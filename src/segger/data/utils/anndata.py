@@ -229,6 +229,22 @@ def setup_anndata(
     # Filter genes and normalise
     ad = _normalise(ad[:, gene_mask].copy())
 
+    # Cap PCA components to what the data supports
+    n_genes = ad.n_vars
+    n_cells = int(ad.obs["filtered"].sum())
+    pca_n_components = max(1, min(cells_embedding_size, n_genes - 1, n_cells - 1))
+
+    # emit warning if PCA components are capped due to data limitations
+    if pca_n_components < cells_embedding_size:
+        warnings.warn(
+            f"Only {n_genes} genes and {n_cells} filtered cells pass the count thresholds: "
+            f"computing {pca_n_components} PCA components instead of {cells_embedding_size}. "
+            f"The model input width (--node-representation-dim) is unchanged."
+        )
+
+    # annotate PCA components in AnnData
+    ad.uns["pca_n_components"] = pca_n_components
+
     # Prepare reference
     if gene_corr_reference is not None:
 
@@ -250,13 +266,13 @@ def setup_anndata(
     #create gene gene correlation matrix, and run pca on that to create the gene embeddings 
     C = np.corrcoef(np.asarray(counts.todense()).T)
     C = np.nan_to_num(C, 0, posinf=True, neginf=True)
-    model = sklearn.decomposition.PCA(n_components=cells_embedding_size)
+    model = sklearn.decomposition.PCA(n_components=pca_n_components)
     ad.varm['X_corr'] = model.fit_transform(C)
     del C, model
 
     # Build PCs on filtered cells and project all cells
     counts_sparse_gpu = cupyx.scipy.sparse.csr_matrix(ad.layers['norm'])
-    model = cuml.PCA(n_components=cells_embedding_size)
+    model = cuml.PCA(n_components=pca_n_components)
     model.fit(counts_sparse_gpu[ad.obs['filtered'].values])
     ad.obsm['X_pca'] = model.transform(counts_sparse_gpu).get()
     del counts_sparse_gpu, model

@@ -1,7 +1,5 @@
-from torch_geometric.loader import DynamicBatchSampler
 from torch_geometric.data import HeteroData
 from torch.utils.data import Dataset
-from tqdm import tqdm
 import geopandas as gpd
 import logging
 import torch
@@ -163,6 +161,11 @@ class TilePredictDataset(Dataset):
             dtype=torch.float32,
         )
 
+        # Edge bound per tile for batching, from exact transcript counts: k
+        # tx-tx edges, one reference edge and ~one candidate edge per
+        # transcript. The margin adds a little; the batch limit is soft.
+        self.edge_bounds = (store.sizes('tx') * (max_k + 2)).tolist()
+
     def __len__(self) -> int:
         """Number of tiles in the dataset."""
         return self.store.n_tiles
@@ -191,7 +194,7 @@ class TilePredictDataset(Dataset):
             cols[nt]['predict_mask'] = own[keep]
 
         tx_edges, belongs = _tile_edges(
-            cols['tx'], ids['bd'], self.max_k, self.max_dist, workers=-1,
+            cols['tx'], ids['bd'], self.max_k, self.max_dist, workers=1,
         )
         candidates = tile_prediction_edges(
             cols['tx']['pos'],
@@ -204,26 +207,3 @@ class TilePredictDataset(Dataset):
             ('tx', 'belongs', 'bd'): belongs,
             ('tx', 'neighbors', 'bd'): candidates,
         })
-
-
-class DynamicBatchSamplerPatch(DynamicBatchSampler):
-    """Prediction batch sampler with an estimated tqdm progress bar."""
-
-    def __len__(self):
-        return len(self.dataset)
-
-    def __iter__(self):
-        # estimate batch count (multiple tiles are batched per iteration)
-        n = len(self.dataset)
-        ids = range(0, n, max(1, n // 50))
-        est = max(1, round(n * sum(self.dataset[i].num_edges for i in ids) / len(ids) / self.max_num))
-        bar = tqdm(total=est, desc="Predicting")
-        for batch in super().__iter__():
-            yield batch
-            bar.update()
-            # hold the bar below 100% until the sampler is actually done.
-            if bar.n >= 0.95 * bar.total:
-                bar.total = int(bar.n / 0.95) + 1
-        bar.total = bar.n
-        bar.close()
-

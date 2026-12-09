@@ -2,6 +2,7 @@ from numpy.typing import ArrayLike
 from scipy.spatial import KDTree
 from typing import Literal
 import geopandas as gpd
+import shapely
 import polars as pl
 import numpy as np
 import cupy as cp
@@ -11,7 +12,6 @@ import cuml
 import cudf
 
 from ...io import TrainingBoundaryFields
-from ...geometry import points_in_polygons
 
 
 def phenograph_rapids(
@@ -195,12 +195,14 @@ def tile_prediction_edges(
             points=points.numpy(),
             query=geometry.get_coordinates().values,
             max_k=max_k,
+            workers=1,
         )
         return edge_index.long()
 
-    # Shape-based graph
-    return points_in_polygons(
-        points=points,
-        polygons=geometry,
-        predicate='contains',
-    ).cpu().long()
+    # Shape-based graph, on the CPU: this runs in dataloader workers, which
+    # are forked and cannot use CUDA. 'within' = strictly inside, like the
+    # GPU 'contains' query; a tile has few polygons, so the tree is cheap.
+    pairs = geometry.sindex.query(
+        shapely.points(points.numpy()), predicate='within',
+    )
+    return torch.from_numpy(pairs).long()

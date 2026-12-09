@@ -18,8 +18,7 @@ import scanpy as sc
 
 from .tile_dataset import (
     TileFitDataset,
-    TilePredictDataset, 
-    DynamicBatchSamplerPatch
+    TilePredictDataset,
 )
 from ..io.preprocessor import StandardPreprocessor, describe_platforms
 from ..io import (
@@ -499,17 +498,18 @@ class ISTDataModule(LightningDataModule):
     def predict_dataloader(self):
         """TODO: Description
         """
-        sampler = DynamicBatchSamplerPatch(
+        sampler = PartitionSampler(
             self.predict_dataset,
             max_num=self.edges_per_batch,
-            mode='edge',
+            mode="edge",
+            # an oversized tile gets a batch of its own rather than an error
+            weights=[min(w, self.edges_per_batch) for w in self.predict_dataset.edge_bounds],
             shuffle=False,
-            skip_too_big=False,
         )
-        # TODO: Add num_workers, this could be a bottleneck
         # TODO: Consider pinning memory: https://docs.pytorch.org/docs/stable/data.html#memory-pinning
         return DataLoader(
             self.predict_dataset,
             batch_sampler=sampler,
             shuffle=False,
+            num_workers=self.num_workers,
         )

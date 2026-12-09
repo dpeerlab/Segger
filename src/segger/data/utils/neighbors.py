@@ -9,7 +9,6 @@ import cugraph
 import torch
 import cuml
 import cudf
-import gc
 
 from ...io import TrainingBoundaryFields
 from ...geometry import points_in_polygons
@@ -86,8 +85,6 @@ def knn_to_edge_index(
             (torch.zeros(1, dtype=torch.long, device=device), deg.cumsum(0))
         )
         del valid, flat, col, row, deg
-        torch.cuda.empty_cache()
-        gc.collect()
 
     return edge_index, index_ptr
 
@@ -158,7 +155,6 @@ def kdtree_neighbors(
 
     del indices, edge_index # remove big tensors before concatenation
     del tree # 9GB for 600M transcripts
-    gc.collect()
 
     edge_indices = torch.cat(edge_indices, dim=1)
     return edge_indices, None

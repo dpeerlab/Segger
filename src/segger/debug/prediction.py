@@ -2,18 +2,17 @@
 
 import os
 import logging
-import pickle
 from pathlib import Path
-from types import SimpleNamespace
 
 
 def _patch_load_from_cache() -> None:
     """Monkey-patch ISTDataModule.load to restore from `debug_dir` cache.
 
-    The original `load()` always re-runs setup_anndata + setup_heterodata + tiling
+    The original `load()` always re-runs setup_anndata + setup_nodes + tiling
     (~2 h on cervical). For predict-only that's wasted: when --debug was set on
     the original run, those outputs are already on disk in `debug_dir` as
-    `data.pt`, `tiles.pkl`, and `adata_debug.h5ad`. Restore from them instead.
+    `data.pt` (node columns + prediction geometry) and `adata_debug.h5ad`.
+    Restore from them instead; the tiling and tile store are rebuilt.
     """
     import scanpy as sc
     import polars as pl
@@ -29,7 +28,6 @@ def _patch_load_from_cache() -> None:
         d = Path(self.debug_dir) if self.debug_dir is not None else None
         cached = {
             "data":  d / "data.pt"           if d else None,
-            "tiles": d / "tiles.pkl"         if d else None,
             "adata": d / "adata_debug.h5ad"  if d else None,
         }
         if d is None or not all(p.exists() for p in cached.values()):
@@ -45,11 +43,9 @@ def _patch_load_from_cache() -> None:
 
         # Cached artifacts
         self.ad   = sc.read_h5ad(cached["adata"])
-        self.data = torch.load(cached["data"], weights_only=False)
-        with open(cached["tiles"], "rb") as f:
-            tiles = pickle.load(f)
-        # Predict only needs `len(self.tiling.tiles)`; a SimpleNamespace shell suffices.
-        self.tiling = SimpleNamespace(tiles=tiles)
+        cache = torch.load(cached["data"], weights_only=False)
+        self.nodes, self.geometry = cache["nodes"], cache["geometry"]
+        self._setup_store()
 
         # Model-side embeddings/similarities — rebuilt from adata
         self.tx_embedding = (
@@ -80,7 +76,7 @@ def run_prediction_only(
 
     os.makedirs(path_outputs, exist_ok=True)
 
-    # Skip the full setup_anndata/setup_heterodata/tiling rebuild
+    # Skip the full setup_anndata/setup_nodes/tiling rebuild
     _patch_load_from_cache()
 
     # load objects (analogous to segment.py)

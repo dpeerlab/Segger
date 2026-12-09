@@ -27,7 +27,8 @@ from ..io import (
     StandardBoundaryFields, 
     get_preprocessor
 )
-from .utils import setup_anndata, setup_heterodata
+from .utils import setup_anndata, setup_nodes, prepare_boundaries, prediction_geometry
+from .tile_store import TileStore
 from .tiling import QuadTreeTiling, SquareTiling
 from .partition import PartitionSampler
 
@@ -333,10 +334,9 @@ class ISTDataModule(LightningDataModule):
 
         )
 
-        self.logger.debug("Setting up HeteroData object...")
-        self.data = setup_heterodata(
+        self.logger.debug("Setting up node columns...")
+        self.nodes = setup_nodes(
             transcripts=tx,
-            boundaries=bd,
             adata=self.ad,
             segmentation_mask=tx_mask, # This is the original mask, which is correct
             cells_embedding_key=(
@@ -344,21 +344,46 @@ class ISTDataModule(LightningDataModule):
                 if self.cells_representation_mode == 'pca'
                 else 'X_morphology'
             ),
-            transcripts_graph_max_k=self.transcripts_graph_max_k,
-            transcripts_graph_max_dist=self.transcripts_graph_max_dist,
-            prediction_graph_mode=self.prediction_graph_mode,
-            prediction_graph_max_k=self.prediction_graph_max_k,
-            prediction_graph_buffer_ratio=self.prediction_graph_buffer_ratio,
+        )
+        # Fail early on bad prediction polygons
+        bd = prepare_boundaries(bd, self.ad, self.prediction_graph_mode)
+        self.geometry = prediction_geometry(
+            bd, self.prediction_graph_buffer_ratio, self.prediction_graph_mode,
         )
 
         if self.debug_dir is not None:
             self.logger.info(f"Saving processed data to {self.debug_dir / 'data.pt'}...")
-            torch.save(self.data, self.debug_dir / "data.pt")
+            torch.save({'nodes': self.nodes, 'geometry': self.geometry}, self.debug_dir / "data.pt")
 
-        # Tile graph dataset
+        self._setup_store()
+
+        # Objects needed by lightning model
+        self.tx_embedding = (
+            pl
+            .from_numpy(self.ad.varm['X_corr'])
+            .cast(pl.Float32)
+            .with_columns(
+                pl.Series(self.ad.var.index).alias(tx_fields.feature))
+        )
+        self.tx_similarity = torch.tensor(
+            self.ad.uns['gene_cluster_similarities'])
+        self.bd_similarity = torch.tensor(
+            self.ad.uns['cell_cluster_similarities'])
+        
+        if self.debug_dir is not None:
+            import pickle
+            self.logger.info(f"Saving training tiles to {self.debug_dir / 'tiles.pkl'}...")
+            with open(self.debug_dir / "tiles.pkl", "wb") as f:
+                pickle.dump(self.tiling.tiles, f)
+
+        self.logger.debug("Data loading is complete.")
+
+    def _setup_store(self):
+        """Tile the nodes and group them by tile; reorders `self.nodes` and
+        `self.geometry` (one geometry per 'bd' node) to the store's order."""
         node_positions = torch.vstack([
-            self.data['tx']['pos'],
-            self.data['bd']['pos'],
+            self.nodes['tx']['pos'],
+            self.nodes['bd']['pos'],
         ])
         self.logger.debug(
             f"Tiling graph: {len(node_positions)} positions, "
@@ -382,27 +407,9 @@ class ISTDataModule(LightningDataModule):
             raise ValueError(
                 f"Unrecognized tiling strategy: '{self.tiling_mode}'."
             )
-        
-        # Objects needed by lightning model
-        self.tx_embedding = (
-            pl
-            .from_numpy(self.ad.varm['X_corr'])
-            .cast(pl.Float32)
-            .with_columns(
-                pl.Series(self.ad.var.index).alias(tx_fields.feature))
-        )
-        self.tx_similarity = torch.tensor(
-            self.ad.uns['gene_cluster_similarities'])
-        self.bd_similarity = torch.tensor(
-            self.ad.uns['cell_cluster_similarities'])
-        
-        if self.debug_dir is not None:
-            import pickle
-            self.logger.info(f"Saving training tiles to {self.debug_dir / 'tiles.pkl'}...")
-            with open(self.debug_dir / "tiles.pkl", "wb") as f:
-                pickle.dump(self.tiling.tiles, f)
 
-        self.logger.debug("Data loading is complete.")
+        self.store = TileStore(self.nodes, self.tiling)
+        self.geometry = self.geometry.iloc[self.store.perm['bd'].numpy()].reset_index(drop=True)
 
     def setup(self, stage: str):
         """TODO: Description
@@ -412,13 +419,14 @@ class ISTDataModule(LightningDataModule):
                           f"{self.tiling_margin_training} µm...")
         if stage == "fit":
             self.fit_dataset = TileFitDataset(
-                data=self.data,
+                store=self.store,
                 tiling=self.tiling,
-                margin=self.tiling_margin_training,            
-                clone=True,  # Keep: Tiling removes edges needed in prediction
+                margin=self.tiling_margin_training,
+                max_k=self.transcripts_graph_max_k,
+                max_dist=self.transcripts_graph_max_dist,
             )
             # Setup training-validation split
-            n = self.fit_dataset._num_partitions
+            n = len(self.fit_dataset)
             indices = torch.randperm(n)
             split = int(self.training_fraction * n)
             self.train_indices = indices[:split]
@@ -427,9 +435,14 @@ class ISTDataModule(LightningDataModule):
         # Tile dataset (outer margin) for prediction
         if stage == "predict":
             self.predict_dataset = TilePredictDataset(
-                data=self.data,
+                store=self.store,
                 tiling=self.tiling,
                 margin=self.tiling_margin_prediction,
+                geometry=self.geometry,
+                max_k=self.transcripts_graph_max_k,
+                max_dist=self.transcripts_graph_max_dist,
+                prediction_max_k=self.prediction_graph_max_k,
+                mode=self.prediction_graph_mode,
             )
         
         # Setup
@@ -443,11 +456,10 @@ class ISTDataModule(LightningDataModule):
         """
         # Clean up data objects no longer needed
         if stage == "fit":
-            del self.fit_dataset.data, self.fit_dataset
+            del self.fit_dataset
             gc.collect()
 
         if stage == "predict":
-            # Note: 'self.predict_dataset.data' is not cloned; don't del
             del self.predict_dataset
 
     def train_dataloader(self):
@@ -457,6 +469,7 @@ class ISTDataModule(LightningDataModule):
             self.fit_dataset,
             max_num=self.edges_per_batch,
             mode="edge",
+            weights=self.fit_dataset.edge_bounds,
             subset=self.train_indices.clone(),
             shuffle=True,
         )
@@ -473,6 +486,7 @@ class ISTDataModule(LightningDataModule):
             self.fit_dataset,
             max_num=self.edges_per_batch,
             mode="edge",
+            weights=self.fit_dataset.edge_bounds,
             subset=self.val_indices.clone(),
             shuffle=False,
         )

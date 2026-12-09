@@ -312,6 +312,7 @@ class PartitionSampler(torch.utils.data.Sampler):
         subset: list[int] | None = None,
         shuffle: bool = False,
         skip_too_big: bool = False,
+        weights: list[int] | None = None,
     ):
         """Initializes the DynamicPartitionBatchSampler.
 
@@ -335,6 +336,9 @@ class PartitionSampler(torch.utils.data.Sampler):
         skip_too_big : bool, optional
             If True, partitions larger than `max_num` are ignored. If False, 
             the packing algorithm will raise a ValueError. Defaults to False.
+        weights : list of int, optional
+            Per-partition weights, replacing the dataset's node/edge sizes
+            (for datasets that build partitions on the fly). Defaults to None.
         """
         self.dataset = dataset
         self.max_num = max_num
@@ -348,14 +352,15 @@ class PartitionSampler(torch.utils.data.Sampler):
         )
 
         # Get partition sizes in numbers of nodes or edges
-        if mode == "edge":
-            weights = self.dataset.partition.edge_sizes
-        else:
-            weights = self.dataset.partition.node_sizes
-        
-        if self.dataset._is_hetero:
-            weights = torch.stack(list(weights.values())).sum(dim=0)
-        self.weights = weights.tolist()
+        if weights is None:
+            if mode == "edge":
+                weights = self.dataset.partition.edge_sizes
+            else:
+                weights = self.dataset.partition.node_sizes
+            if self.dataset._is_hetero:
+                weights = torch.stack(list(weights.values())).sum(dim=0)
+            weights = weights.tolist()
+        self.weights = list(weights)
 
         # Start as stale in case something goes wrong in batch generation
         self.batches: List[List[int]] = []

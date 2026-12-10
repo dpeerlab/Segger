@@ -20,6 +20,8 @@ def quadtree_leaf_bounds(
     margin_bounds: float = 50.0,
     seed: int = 0,
     min_tile_size: float = MIN_TILE_SIZE,
+    extent: tuple[float, float, float, float] | None = None,
+    n_total: int | None = None,
 ) -> np.ndarray:
     """Compute quadtree leaf boxes for 2D points with fastquadtree.
 
@@ -38,6 +40,12 @@ def quadtree_leaf_bounds(
     min_tile_size : float, optional
         Minimum leaf side length in µm. Splitting stops at this size even if
         the leaf still holds more than `max_size` points.
+    extent : tuple, optional
+        (x_min, y_min, x_max, y_max) of all points, when `positions` is
+        already a sample of them. Defaults to the extent of `positions`.
+    n_total : int, optional
+        Number of points `positions` was sampled from; `max_size` refers to
+        those. Defaults to `len(positions)`.
 
     Returns
     -------
@@ -48,23 +56,26 @@ def quadtree_leaf_bounds(
     from fastquadtree import QuadTree
 
     # extent from all points so every point lands inside the root box
-    x_min, y_min = (positions.amin(0).double() - margin_bounds).tolist()
-    x_max, y_max = (positions.amax(0).double() + margin_bounds).tolist()
+    if extent is None:
+        extent = (*positions.amin(0).double().tolist(), *positions.amax(0).double().tolist())
+    x_min, y_min = extent[0] - margin_bounds, extent[1] - margin_bounds
+    x_max, y_max = extent[2] + margin_bounds, extent[3] + margin_bounds
 
     # square root box so every node is square, as with the cuSpatial quadtree
     side = max(x_max - x_min, y_max - y_min)
     x_max, y_max = x_min + side, y_min + side
 
-    n = len(positions)
+    n = len(positions) if n_total is None else n_total
 
     # sample on-device - less data to transfer
-    if n > max_points:
+    if len(positions) > max_points:
         generator = torch.Generator(device=positions.device).manual_seed(seed)
         index = torch.randint(
-            n, (max_points,), device=positions.device, generator=generator
+            len(positions), (max_points,), device=positions.device, generator=generator
         )
         positions = positions[index]
-        max_size = max(1, round(max_size * max_points / n))
+    if len(positions) < n:
+        max_size = max(1, round(max_size * len(positions) / n))
     
     # fastquadtree is CPU-only.
     positions = positions.cpu().numpy().astype(np.float64)

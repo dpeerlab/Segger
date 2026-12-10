@@ -241,12 +241,27 @@ class QuadTreeTiling(Tiling):
         labels = assign_points_to_polygons(
             positions.cpu(), bounds_to_cuspa(bounds), 'intersects'
         )
-        counts = cp.asnumpy(cp.bincount(labels[labels >= 0], minlength=len(bounds)))
+        # chunked, shifted by one for unmatched (-1): a boolean mask over
+        # more than 2**31 labels overflows cupy's indexing
+        chunk = 2 ** 30
+        counts = sum(
+            cp.bincount(labels[s:s + chunk] + 1, minlength=len(bounds) + 1)
+            for s in range(0, len(labels), chunk)
+        )
+        counts = cp.asnumpy(counts[1:])
         if (counts == 0).any():
             logger.warning(f"Dropping {int((counts == 0).sum())} empty quadtree leaf tile(s)")
             bounds = bounds[counts > 0]
         self._tiles = bounds_to_geoseries(bounds)
         self._tile_polygons()
+
+    @classmethod
+    def from_bounds(cls, bounds: np.ndarray) -> "QuadTreeTiling":
+        """Tiling of given (K, 4) leaf bounds, e.g. built from a sample."""
+        self = cls.__new__(cls)
+        self._tiles = bounds_to_geoseries(bounds)
+        self._tile_polygons()
+        return self
 
     @property
     def tiles(self) -> gpd.GeoSeries:

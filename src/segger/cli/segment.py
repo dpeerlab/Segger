@@ -350,6 +350,19 @@ def segment(
         group=group_loss,
     )] = registry.get_default("sg_weight_end"),
 
+    low_memory: Annotated[bool, Parameter(
+        help="Stream transcripts instead of loading them: the tile store and predictions "
+             "go to the scratch directory on disk. For datasets too large for memory; "
+             "output rows are then in tile order rather than sorted by row index.",
+        group=group_io,
+    )] = False,
+
+    scratch_directory: Annotated[Path | None, Parameter(
+        help="Directory for --low-memory intermediates (tile store, predictions); "
+             "defaults to `scratch` in the output directory.",
+        group=group_io,
+    )] = None,
+
     # Reference
     debug: Annotated[bool, Parameter(
         help="Whether to save additional debug information (trainer, predictions).",
@@ -389,6 +402,9 @@ def segment(
             json.dump(params, f, indent=2, default=str)
         logger.info(f"Saved run params to {debug_dir / 'params.json'}")
 
+    if low_memory and scratch_directory is None:
+        scratch_directory = Path(output_directory) / "scratch"
+
     # Remove SLURM environment autodetect
     from lightning.pytorch.plugins.environments import SLURMEnvironment
     SLURMEnvironment.detect = lambda: False
@@ -422,6 +438,8 @@ def segment(
         debug_dir=debug_dir,
         transcripts=transcripts,
         boundaries=boundaries,
+        low_memory=low_memory,
+        scratch_directory=scratch_directory,
     )
     
     # Setup Lightning Model
@@ -461,6 +479,8 @@ def segment(
     writer = ISTSegmentationWriter(
         output_directory,
         debug=debug,
+        low_memory=low_memory,
+        scratch_directory=scratch_directory,
     )
     callbacks = [writer]
 
@@ -489,7 +509,10 @@ def segment(
     # Prediction
     logger.info("Start prediction")
     trainer.progress_bar_callback.disable()  # predict sampler shows its own tqdm bar
-    predictions = trainer.predict(model=model, datamodule=datamodule)
+    # low-memory: the writer has the predictions on disk; keep none here
+    predictions = trainer.predict(
+        model=model, datamodule=datamodule, return_predictions=not low_memory,
+    )
 
     # Export, then point to the remaining formats
     out = Path(os.path.abspath(output_directory))

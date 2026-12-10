@@ -26,8 +26,11 @@ from ..io import (
     StandardBoundaryFields, 
     get_preprocessor
 )
-from .utils import setup_anndata, setup_nodes, prepare_boundaries, prediction_geometry
-from .tile_store import TileStore
+from .utils import (
+    setup_anndata, setup_nodes, prepare_boundaries, prediction_geometry,
+    transcript_columns, boundary_tensors,
+)
+from .tile_store import TileStore, build_disk_store
 from .tiling import QuadTreeTiling, SquareTiling
 from .partition import PartitionSampler
 
@@ -156,6 +159,14 @@ class ISTDataModule(LightningDataModule):
         `prediction_graph_mode="cell"`, so the file defines the prediction
         polygons, one per training cell. Without `transcripts`,
         `platform="standard"` is needed for standard-format directories.
+    low_memory : bool, default=False
+        Stream transcripts instead of loading them: counts and node columns
+        are computed with polars' streaming engine, and the tile store is
+        written to `scratch_directory` (zarr) and read tile by tile. For
+        datasets too large for memory; adaptive tiling only.
+    scratch_directory : Path or None, default=None
+        Directory for the on-disk tile store and other intermediates of
+        `low_memory` mode (required with it).
     """
     input_directory: Path | None
     platform: str | None = None
@@ -189,6 +200,8 @@ class ISTDataModule(LightningDataModule):
     debug_dir: Path | None = None
     transcripts: "pl.DataFrame | pd.DataFrame | str | Path | None" = None
     boundaries: "gpd.GeoDataFrame | str | Path | None" = None
+    low_memory: bool = False
+    scratch_directory: Path | None = None
     
     def __post_init__(self):
         """TODO: Description
@@ -222,6 +235,13 @@ class ISTDataModule(LightningDataModule):
             raise ValueError(
                 "`input_directory` is required unless `platform` is 'standard' (or the inputs are in memory)."
             )
+        if self.low_memory:
+            if self.scratch_directory is None:
+                raise ValueError("`low_memory` needs a `scratch_directory` for the on-disk tile store.")
+            if self.tiling_mode != "adaptive":
+                raise ValueError("`low_memory` supports only `tiling_mode='adaptive'`.")
+            self.scratch_directory = Path(self.scratch_directory)
+            self.scratch_directory.mkdir(parents=True, exist_ok=True)
 
         # setup logging
         self.logger = logging.getLogger(__name__)
@@ -279,12 +299,18 @@ class ISTDataModule(LightningDataModule):
                 transcript_field_overrides=tx_overrides,
                 boundary_field_overrides=bd_overrides,
             )
-        tx = self.tx = pp.transcripts
         bd = pp.boundaries
+        if self.low_memory:
+            # never loaded: every use of `tx` below streams from the input files
+            tx = pp.scan_transcripts()
+            any_ = lambda e: tx.select(e.any()).collect(engine="streaming").item()
+        else:
+            tx = self.tx = pp.transcripts
+            any_ = lambda e: tx.select(e.any()).item()
 
         # Fall back to cell mode when the data has no nucleus information
         if self.segmentation_graph_mode == "nucleus":
-            has_nuclear_tx = (tx[tx_fields.compartment] == tx_fields.nucleus_value).any()
+            has_nuclear_tx = any_(pl.col(tx_fields.compartment) == tx_fields.nucleus_value)
             has_nuclei = (bd[bd_fields.boundary_type] == bd_fields.nucleus_value).any()
             if not (has_nuclear_tx and has_nuclei):
                 self.logger.warning(
@@ -330,8 +356,16 @@ class ISTDataModule(LightningDataModule):
             compute_morphology=(self.cells_representation_mode == "morphology"),
             gene_corr_reference=gene_corr_reference,
             gene_missing_strategy=self.gene_missing_strategy,
-
+            low_memory=self.low_memory,
         )
+        cells_embedding_key = (
+            'X_pca' if self.cells_representation_mode == 'pca' else 'X_morphology'
+        )
+
+        if self.low_memory:
+            self._load_low_memory(tx, tx_mask, bd, cells_embedding_key)
+            self._finish_load(tx_fields)
+            return
 
         self.logger.debug("Setting up node columns...")
         self.nodes = setup_nodes(
@@ -355,8 +389,33 @@ class ISTDataModule(LightningDataModule):
             torch.save({'nodes': self.nodes, 'geometry': self.geometry}, self.debug_dir / "data.pt")
 
         self._setup_store()
+        self._finish_load(tx_fields)
 
-        # Objects needed by lightning model
+    def _load_low_memory(self, tx: pl.LazyFrame, tx_mask: pl.Expr, bd, cells_embedding_key: str):
+        """Node columns streamed to parquet, then tiled into an on-disk store."""
+        columns_path = self.scratch_directory / "transcript_columns.parquet"
+        self.logger.info(f"Streaming transcript node columns to {columns_path}...")
+        transcript_columns(tx, self.ad, tx_mask).sink_parquet(columns_path)
+
+        bd_nodes = boundary_tensors(self.ad, cells_embedding_key)
+        bd = prepare_boundaries(bd, self.ad, self.prediction_graph_mode)
+        self.geometry = prediction_geometry(
+            bd, self.prediction_graph_buffer_ratio, self.prediction_graph_mode,
+        )
+        if self.debug_dir is not None:
+            self.logger.info(f"Saving processed data to {self.debug_dir / 'data.pt'}...")
+            torch.save({'nodes': {'bd': bd_nodes}, 'geometry': self.geometry}, self.debug_dir / "data.pt")
+
+        self.logger.info(f"Writing tile store to {self.scratch_directory / 'tile_store'}...")
+        self.store, self.tiling = build_disk_store(
+            columns_path, bd_nodes, self.tiling_nodes_per_tile,
+            self.scratch_directory / "tile_store",
+        )
+        columns_path.unlink()
+        self.geometry = self.geometry.iloc[self.store.perm['bd'].numpy()].reset_index(drop=True)
+
+    def _finish_load(self, tx_fields):
+        """Objects needed by the lightning model (both loading paths)."""
         self.tx_embedding = (
             pl
             .from_numpy(self.ad.varm['X_corr'])

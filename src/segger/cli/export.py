@@ -97,8 +97,8 @@ _MinCounts = Annotated[
     int,
     Parameter(
         group=_group_opts,
-        help="Drop cells with fewer than this many assigned transcripts from every element; their transcripts "
-        "get filtered=False (must be >= 3, since boundaries need >= 3 points).",
+        help="Drop cells with fewer than this many assigned transcripts from every element: their transcripts "
+        "get exceeds_min_counts=False and filtered=False (must be >= 3, since boundaries need >= 3 points).",
     ),
 ]
 
@@ -220,6 +220,7 @@ def _merge_sdata_transcripts(sdata_tx: dd.DataFrame, tx: pl.DataFrame) -> dd.Dat
         "segger_similarity": "segger_similarity",
         "similarity_threshold": "segger_similarity_threshold",
         "converged": "segger_converged",
+        "exceeds_min_counts": "segger_exceeds_min_counts",
         "filtered": "segger_filtered",
     }
 
@@ -356,52 +357,44 @@ def export(
 
     # load tx
     tx = load_transcripts(segmentation_path, source_path)
-    tx_filtered = tx if include_all_transcripts else tx.filter(pl.col("filtered"))
+
+    # cells with < min_counts filtered transcripts are dropped from every element
+    n_filtered = pl.col("filtered").sum().over("segger_cell_id")
+    tx = tx.with_columns(
+        (pl.col("segger_cell_id").is_not_null() & (n_filtered >= min_counts)).alias("exceeds_min_counts")
+    ).with_columns((pl.col("filtered") & pl.col("exceeds_min_counts")).alias("filtered"))
+    tx_filtered = tx.filter(pl.col("filtered"))
+
+    # None (default): tx stays unfiltered, tx_filtered stays filtered; explicit True/False overrides both
+    if include_all_transcripts is False:
+        tx = tx_filtered
+    if include_all_transcripts:
+        tx_filtered = tx
 
     if output_directory is not None:
         output_directory.mkdir(parents=True, exist_ok=True)
-
-    # one cell set for every element: cells with >= min_counts transcripts (and a polygon, if boundaries are built)
-    counts = tx_filtered.drop_nulls("segger_cell_id").group_by("segger_cell_id").len()
-    cells = counts.filter(pl.col("len") >= min_counts)["segger_cell_id"]
 
     # compute outputs
     gdf = None
     if "boundaries" in selected or "spatialdata" in selected or "xeniumranger" in selected:
         from ..export import generate_boundaries
-        gdf = generate_boundaries(
-            tx_filtered.filter(pl.col("segger_cell_id").is_in(cells)),
-            cell_id="segger_cell_id",
-            method=method,
-            smoothing=chaikin_iterations,
-        )
-        cells = pl.Series(gdf.index.to_numpy(), dtype=pl.String)
-
-    # transcripts of dropped cells keep their cell id but are no longer filtered
-    unfilter = (pl.col("filtered") & pl.col("segger_cell_id").is_in(cells)).alias("filtered")
-    tx = tx.with_columns(unfilter)
-    tx_filtered = tx if include_all_transcripts else tx.filter(pl.col("filtered"))
-    # None (default): tx stays unfiltered, tx_filtered stays filtered; explicit True/False overrides both
-    if include_all_transcripts is False:
-        tx = tx_filtered
-    tx_cells = tx_filtered.filter(pl.col("segger_cell_id").is_in(cells))
+        gdf = generate_boundaries(tx_filtered.drop_nulls("segger_cell_id"), cell_id="segger_cell_id", method=method, smoothing=chaikin_iterations)
 
     adata = None
     if "anndata" in selected or "spatialdata" in selected:
         from ..export import build_anndata
         adata = build_anndata(
-            tx_cells,
+            tx_filtered,
             cell_id="segger_cell_id",
             z="z",
             area=gdf.geometry.area if gdf is not None else None,
             region=sdata_cell_boundaries_name,
         )
 
-    expected = set(cells)
-    assert set(tx.filter(pl.col("filtered"))["segger_cell_id"]) <= expected
-    assert set(tx_cells["segger_cell_id"]) == expected
-    assert gdf is None or set(gdf.index) == expected
-    assert adata is None or set(adata.obs_names) == expected
+    # same cells everywhere; boundaries can only miss the degenerate cells generate_boundaries warns about
+    cells = set(tx_filtered["segger_cell_id"].drop_nulls())
+    assert adata is None or set(adata.obs_names) == cells
+    assert gdf is None or set(gdf.index) <= cells
 
     # save outputs
     if "transcripts-filtered" in selected:

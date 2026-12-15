@@ -10,7 +10,7 @@ Run segger: CLI
        -i /path/to/your/ist/data/ \
        -o /path/to/save/outputs/
 
-``-i`` is a standardized IST dataset directory (Xenium, CosMx, ...); ``-o`` is where outputs are
+``-i`` is a standardized IST dataset directory (10x Xenium, 10x Atera, NanoString CosMx, Vizgen MERSCOPE); ``-o`` is where outputs are
 written. The main output is ``segger_segmentation.parquet``, the per-transcript assignment table (see :doc:`outputs`).
 ``segger segment`` also exports an AnnData table to ``<output>/export`` by default. To export more outputs,
 use ``--export`` (e.g. ``--export anndata xeniumranger``), or ``--empty-export`` to skip it; see

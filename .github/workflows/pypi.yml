@@ -4,7 +4,8 @@ name: PyPI release
 
 on:
   push:
-    tags: ["v*"]
+    # dev tags (e.g. v1.1.0.dev1) only build the Docker image
+    tags: ["v*", "!v*.dev*"]
 
 permissions:
   contents: read

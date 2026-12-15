@@ -1,14 +1,12 @@
 # syntax=docker/dockerfile:1
 FROM python:3.13.18-slim-bookworm
 
-# system libraries for opencv
-# nf-core spatialaxe support:
-# - install procps for ps
-# - set upy cache dir (no write access to ~)
+# system libraries for opencv; procps provides `ps` for nf-core/spatialxe
 RUN apt-get update \
     && apt-get install -y --no-install-recommends libgl1 libglib2.0-0 procps \
     && rm -rf /var/lib/apt/lists/*
 
+# CuPy cache in /tmp: nf-core/spatialxe runs without a writable home
 ENV VIRTUAL_ENV=/opt/venv \
     PATH=/opt/venv/bin:$PATH \
     PYTHONUNBUFFERED=1 \
@@ -31,5 +29,5 @@ RUN useradd --create-home segger
 USER segger
 WORKDIR /data
 
-ENTRYPOINT ["segger"]
-CMD ["--help"]
+# no entrypoint, so commands run as `docker run <image> segger segment ...`
+CMD ["segger", "--help"]

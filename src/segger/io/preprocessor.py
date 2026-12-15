@@ -784,7 +784,7 @@ class XeniumPreprocessor(ISTPreprocessor):
 
         # Read in flat vertices and convert to geometries
         bd = pl.read_parquet(filepath, parallel='row_groups')
-        # a new polygon starts where cell_id or label_id changes (nuclei of one cell share a cell_id)
+        # a new polygon starts where cell_id or label_id changes; needed to combine multiple nuclei of one cell (shared cell_id) below
         keys = [raw.id] + ([raw.label_id] if raw.label_id in bd.columns else [])
         start = pl.any_horizontal([pl.col(k) != pl.col(k).shift() for k in keys]).fill_null(True)
         start = bd.select(start).to_series()

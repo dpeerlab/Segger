@@ -63,4 +63,5 @@ to implement segger natively into `sopa <https://github.com/prism-oncology/sopa/
    * - ``--min-counts``
      - 3
      - Minimum assigned transcripts a cell must have to be included in every element; transcripts of
-       dropped cells get ``filtered=False``. Must be ``>= 3``, since boundaries need ``>= 3`` points.
+       dropped cells get ``exceeds_min_counts=False`` and ``filtered=False``. Must be ``>= 3``, since
+       boundaries need ``>= 3`` points.

@@ -7,6 +7,7 @@ rounded with Chaikin smoothing. One Shapely polygon per cell.
 
 from __future__ import annotations
 
+import logging
 import os
 from concurrent.futures import ProcessPoolExecutor
 from typing import Callable, Literal, Optional, Union
@@ -20,6 +21,8 @@ from shapely.geometry import LineString, MultiPoint, Polygon
 from shapely.geometry.base import BaseGeometry
 from shapely.ops import polygonize
 from tqdm import tqdm
+
+logger = logging.getLogger(__name__)
 
 
 def _as_polygon(geom: BaseGeometry) -> Optional[Polygon]:
@@ -230,4 +233,7 @@ def generate_boundaries(
     gdf = gpd.GeoDataFrame(
         {"cell_id": ids, "n_transcripts": n_tx}, geometry=geoms, index=pd.Index(ids, name="cell_id")
     )
+    n_missing = int(gdf.geometry.isna().sum())
+    if n_missing:
+        logger.warning(f"{n_missing} cells have no boundary (degenerate: duplicate or collinear points); they are left out of the boundaries.")
     return gdf[~gdf.geometry.isna()]

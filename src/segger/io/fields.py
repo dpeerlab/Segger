@@ -50,6 +50,7 @@ class XeniumBoundaryFields:
     x: str = 'vertex_x'
     y: str = 'vertex_y'
     id: str = 'cell_id'
+    label_id: str = 'label_id'
 
 
 # Atera stores transcripts and polygons as zipped zarr; the reader builds Xenium-style columns from them.

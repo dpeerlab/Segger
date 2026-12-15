@@ -157,3 +157,29 @@ def fix_invalid_geometry(gdf: gpd.GeoDataFrame) -> gpd.GeoDataFrame:
     gdf.loc[problem_indices, gdf.geometry.name] = fixed_step2
     
     return gdf
+
+
+def merge_polygons_per_id(
+    gdf: gpd.GeoDataFrame,
+    ratio: float = 0.3,
+) -> gpd.GeoDataFrame:
+    """
+    Return one polygon per index label. Labels with several polygons (e.g. a
+    cell with multiple nuclei) get the concave hull of all their parts,
+    unioned with the parts so that none is cut off.
+    """
+    dup = gdf.index.duplicated(keep=False)
+    if not dup.any(): return gdf
+
+    merged = {}
+    for label, parts in gdf.geometry[dup].groupby(level=0):
+        parts = list(parts)
+        hull = shapely.concave_hull(shapely.MultiPolygon(parts), ratio=ratio)
+        poly = shapely.union_all([shapely.make_valid(hull), *parts])
+        # fall back to the convex hull if the parts do not join into one polygon
+        merged[label] = poly if poly.geom_type == 'Polygon' else poly.convex_hull
+
+    out = gdf[~gdf.index.duplicated()].copy()
+    out.loc[list(merged), out.geometry.name] = gpd.GeoSeries(
+        list(merged.values()), index=list(merged), crs=out.crs)
+    return out

@@ -21,6 +21,7 @@ from .cosmx import get_cosmx_polygons
 from .utils import (
     contours_to_polygons,
     fix_invalid_geometry,
+    merge_polygons_per_id,
 )
 from .fields import (
     MerscopeTranscriptFields,
@@ -783,12 +784,18 @@ class XeniumPreprocessor(ISTPreprocessor):
 
         # Read in flat vertices and convert to geometries
         bd = pl.read_parquet(filepath, parallel='row_groups')
-        bd = contours_to_polygons(
+        # a new polygon starts where cell_id or label_id changes (nuclei of one cell share a cell_id)
+        keys = [raw.id] + ([raw.label_id] if raw.label_id in bd.columns else [])
+        start = pl.any_horizontal([pl.col(k) != pl.col(k).shift() for k in keys]).fill_null(True)
+        start = bd.select(start).to_series()
+        polygons = contours_to_polygons(
             x=bd[raw.x].to_numpy(),
             y=bd[raw.y].to_numpy(),
-            ids=bd[raw.id].to_numpy(),
+            ids=start.cum_sum().to_numpy(),
         )
-        bd = fix_invalid_geometry(bd)
+        polygons = fix_invalid_geometry(polygons)
+        polygons.index = bd[raw.id].to_numpy()[start.to_numpy()]
+        bd = merge_polygons_per_id(polygons)
         # Standardize cell ids and types
         bd[std.boundary_type] = boundary_type
         return bd
@@ -922,13 +929,9 @@ class AteraPreprocessor(XeniumPreprocessor):
             indices=np.repeat(np.arange(len(num_vertices)), num_vertices),
         ))
         cell_ids = self._cell_id_str(cells['cell_id'][:], self.tx_fields.null_cell_id)
-        bd = gpd.GeoDataFrame(
-            geometry=polygons,
-            index=cell_ids.to_numpy()[polygon_set['cell_index'][:]],
-        )
-        # shortcut: multinucleated cells keep only their largest nucleus; use a MultiPolygon if all nuclei matter
-        bd = bd.iloc[np.argsort(-bd.area.to_numpy(), kind='stable')]
-        bd = fix_invalid_geometry(bd[~bd.index.duplicated()])
+        bd = fix_invalid_geometry(gpd.GeoDataFrame(geometry=polygons))
+        bd.index = cell_ids.to_numpy()[polygon_set['cell_index'][:]]
+        bd = merge_polygons_per_id(bd)
         bd[StandardBoundaryFields().boundary_type] = boundary_type
         return bd
 

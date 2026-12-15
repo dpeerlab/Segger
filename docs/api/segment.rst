@@ -38,7 +38,7 @@ I/O
        (sets ``--prediction-mode cell``). It needs one polygon per training cell ID.
    * - ``--platform``
      - None
-     - Input format (e.g. ``10x_xenium``, ``standard``). Auto-detected if not set.
+     - Input format (e.g. ``10x_xenium``, ``10x_atera``, ``standard``). Auto-detected if not set.
    * - ``--debug``
      - ``False``
      - Save additional debug info (trainer, predictions).

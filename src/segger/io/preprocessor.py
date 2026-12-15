@@ -1377,10 +1377,10 @@ def _infer_platform(
             f"Could not infer platform from data directory: {err_str}."
         )
     elif len(matches) > 1:
-        conflicting_platforms = ", ".join(matches)
+        conflicting_platforms = " or ".join(f"'{m}'" for m in matches)
         raise ValueError(
-            f"Ambiguous data directory: Multiple platforms match: "
-            f"{conflicting_platforms}."
+            f"Ambiguous data directory: not sure if this is {conflicting_platforms}. "
+            f"Choose one with `--platform <platform>`."
         )
     return matches[0]
 

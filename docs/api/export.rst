@@ -61,6 +61,6 @@ to implement segger natively into `sopa <https://github.com/prism-oncology/sopa/
        ``--include-all-transcripts`` makes every element use all transcripts;
        ``--no-include-all-transcripts`` restricts every element to filtered ones.
    * - ``--min-counts``
-     - 10
-     - Minimum assigned transcripts a cell must have to be included (must be ``>= 3`` for
-       ``spatialdata``, since boundaries need ``>= 3`` points).
+     - 3
+     - Minimum assigned transcripts a cell must have to be included in every element; transcripts of
+       dropped cells get ``filtered=False``. Must be ``>= 3``, since boundaries need ``>= 3`` points.

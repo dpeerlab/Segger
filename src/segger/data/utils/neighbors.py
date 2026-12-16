@@ -184,8 +184,12 @@ def tile_prediction_edges(
     geometry: gpd.GeoSeries,
     max_k: int,
     mode: Literal['nucleus', 'cell', 'uniform'] = 'cell',
+    mask: torch.Tensor | None = None,
 ) -> torch.Tensor:
-    """tx->bd candidate edges (2, E) between (N, 2) `points` and `geometry`."""
+    """tx->bd candidate edges (2, E) between (N, 2) `points` and `geometry`.
+
+    In the shape modes, only points in `mask` (all if None) get candidates.
+    """
     if len(points) == 0 or len(geometry) == 0:
         return torch.empty(2, 0, dtype=torch.long)
 
@@ -202,7 +206,9 @@ def tile_prediction_edges(
     # Shape-based graph, on the CPU: this runs in dataloader workers, which
     # are forked and cannot use CUDA. 'within' = strictly inside, like the
     # GPU 'contains' query; a tile has few polygons, so the tree is cheap.
-    pairs = geometry.sindex.query(
-        shapely.points(points.numpy()), predicate='within',
-    )
-    return torch.from_numpy(pairs).long()
+    idx = torch.arange(len(points)) if mask is None else mask.nonzero().squeeze(1)
+    pairs = torch.from_numpy(geometry.sindex.query(
+        shapely.points(points[idx].numpy()), predicate='within',
+    )).long()
+    pairs[0] = idx[pairs[0]]
+    return pairs

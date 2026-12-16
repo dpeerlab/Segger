@@ -6,7 +6,7 @@ from torch_geometric.transforms import BaseTransform
 from torch_geometric.utils import negative_sampling
 from lightning.pytorch import LightningDataModule
 from torchvision.transforms import Compose
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Literal
 import scanpy as sc
 from pathlib import Path
@@ -91,8 +91,9 @@ class ISTDataModule(LightningDataModule):
     platform : str or None, default=None
         Input platform (e.g. "10x_xenium", "standard"). Inferred from the
         input directory if None. Ignored for in-memory inputs (standard format).
-    num_workers : int, default=8
-        Number of workers for DataLoader processes.
+    num_workers : int, default=os.process_cpu_count()
+        Number of workers for DataLoader processes; defaults to the CPUs
+        available to this process (respects affinity, e.g. SLURM's `-c`).
     cells_representation_mode : {"pca", "morphology"}, default="pca"
         Feature representation used for cell embeddings.
     cells_embedding_size : int or None, default=128
@@ -159,7 +160,7 @@ class ISTDataModule(LightningDataModule):
     """
     input_directory: Path | None
     platform: str | None = None
-    num_workers: int = 8
+    num_workers: int = field(default_factory=os.process_cpu_count)
     cells_representation_mode: Literal["pca", "morphology"] = "pca"
     cells_embedding_size: int | None = 128
     cells_min_counts: int = 10

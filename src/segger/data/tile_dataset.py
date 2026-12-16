@@ -196,11 +196,14 @@ class TilePredictDataset(Dataset):
         tx_edges, belongs = _tile_edges(
             cols['tx'], ids['bd'], self.max_k, self.max_dist, workers=1,
         )
+        # only the tile's own transcripts are predicted; margin ones just
+        # pass messages, so they need no candidates
         candidates = tile_prediction_edges(
             cols['tx']['pos'],
             self.geometry.iloc[ids['bd'].numpy()].reset_index(drop=True),
             self.prediction_max_k,
             self.mode,
+            mask=cols['tx']['predict_mask'],
         )
         return _tile_graph(cols, {
             ('tx', 'neighbors', 'tx'): tx_edges,

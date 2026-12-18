@@ -6,7 +6,7 @@ from skimage.filters import threshold_yen
 from .utils.threshold import threshold_li_custom
 from lightning.pytorch import Trainer, LightningModule
 from torch_geometric.data import HeteroData
-from typing import Sequence, Any
+from typing import Any, Iterable, Sequence
 from pathlib import Path
 import polars as pl
 import torch
@@ -31,6 +31,7 @@ class ISTSegmentationWriter(BasePredictionWriter):
     not sorted by row index.
     """
     FLUSH_ROWS = 20_000_000
+    THRESHOLD_BATCH_ROWS = 250_000_000  # ~1.5 GB of (gene, similarity) per batch
 
     def __init__(
             self,
@@ -187,9 +188,11 @@ class ISTSegmentationWriter(BasePredictionWriter):
         
         # Per-gene thresholding (iterative to reduce memory usage)
         logger.info(f"Finding per-gene similarity thresholds, using {segmentation.shape[0]/1e6:.1f}M transcripts...")
+        assigned = segmentation.filter(pl.col('segger_cell_id').is_not_null())
         thresholds = cls.feature_thresholds(
-            segmentation.filter(pl.col('segger_cell_id').is_not_null()), logger,
+            ((f[0], g["segger_similarity"]) for f, g in assigned.group_by(tx_fields.feature)), logger,
         )
+        del assigned
 
         # Join
         logger.debug("Joining thresholds with segmentation...")
@@ -203,26 +206,26 @@ class ISTSegmentationWriter(BasePredictionWriter):
         return segmentation
 
     @staticmethod
-    def feature_thresholds(assigned: pl.DataFrame, logger: logging.Logger) -> pl.DataFrame:
-        """Per-gene similarity thresholds from assigned transcripts'
-        (feature, segger_similarity); genes that fail to converge get the
-        median threshold of the others."""
+    def feature_thresholds(
+        groups: Iterable[tuple[Any, pl.Series]], logger: logging.Logger,
+    ) -> pl.DataFrame:
+        """Per-gene similarity thresholds from `(feature, segger_similarity)`
+        pairs, one per gene, over its assigned transcripts; genes that fail
+        to converge get the median threshold of the others. Only one gene's
+        similarities need be in memory at a time."""
         tx_fields = TrainingTranscriptFields()
-        segmentation_group = assigned.group_by(tx_fields.feature)
 
         n = 10_000_000
         thresholds = []
         failed_to_converge = []
-        n_groups = segmentation_group.len().height
 
-        for i, (feature, group) in enumerate(segmentation_group):
+        for i, (feature, arr) in enumerate(groups):
 
             # log step
             if (i + 1) % 50 == 0:
-                logger.debug(f"Processing feature {i+1}/{n_groups} (feature {feature[0]} | transcripts {group.shape[0]/1e3:.1f}K)...")
+                logger.debug(f"Processing feature {i+1} (feature {feature} | transcripts {arr.shape[0]/1e3:.1f}K)...")
 
             # sample if too many
-            arr = group["segger_similarity"]
             if arr.shape[0] > n:
                 arr = arr.sample(n=n, seed=0)
             arr = arr.to_numpy()
@@ -233,12 +236,12 @@ class ISTSegmentationWriter(BasePredictionWriter):
                 tli = threshold_li_custom(arr, max_iter=250)
                 threshold = min(tye, tli)
             except StopIteration:
-                logger.debug(f"Failed to converge {feature[0]}. Will use 50% quantile of segger similarities of other genes as cutoff.")
-                failed_to_converge.append(feature[0])
+                logger.debug(f"Failed to converge {feature}. Will use 50% quantile of segger similarities of other genes as cutoff.")
+                failed_to_converge.append(feature)
                 continue
 
             # append threshold
-            thresholds.append({tx_fields.feature: feature[0], "similarity_threshold": threshold.item(), "converged": True})
+            thresholds.append({tx_fields.feature: feature, "similarity_threshold": threshold.item(), "converged": True})
             
             # cleanup
             del arr
@@ -252,6 +255,37 @@ class ISTSegmentationWriter(BasePredictionWriter):
             thresholds.append({tx_fields.feature: feature, "similarity_threshold": global_threshold, "converged": False})
         logger.debug(f"Global Threshold: {global_threshold} | Used this to backfill {len(failed_to_converge)} features.")
         return pl.DataFrame(thresholds)
+
+    @classmethod
+    def thresholds_from_parts(
+        cls, assigned: pl.LazyFrame, batch_rows: int = THRESHOLD_BATCH_ROWS,
+    ) -> pl.DataFrame:
+        """`feature_thresholds` of the (lazy) assigned predictions, collected a
+        batch of genes (~`batch_rows` transcripts) at a time; a gene with more
+        transcripts than that is a batch of its own."""
+        tx_fields = TrainingTranscriptFields()
+        gene, sim = tx_fields.feature, "segger_similarity"
+        assigned = assigned.select(pl.col(gene).cast(pl.UInt16), sim)
+        counts = (
+            assigned.group_by(gene).len().collect(engine="streaming")
+            .sort(gene)
+            .with_columns(batch=(pl.col("len").cum_sum() - pl.col("len")) // batch_rows)
+        )
+
+        def groups():
+            for (_,), batch_counts in counts.group_by("batch", maintain_order=True):
+                # stable sort: each gene's rows keep their order, so sampling matches the in-memory path
+                batch = (
+                    assigned.filter(pl.col(gene).is_in(batch_counts[gene].implode()))
+                    .collect(engine="streaming")
+                    .sort(gene, maintain_order=True)[sim]
+                )
+                offset = 0
+                for g, n in batch_counts.select(gene, "len").iter_rows():
+                    yield g, batch.slice(offset, n)
+                    offset += n
+
+        return cls.feature_thresholds(groups(), logger)
 
     # Low-memory path: predictions go to disk batch by batch
     def write_on_batch_end(
@@ -302,17 +336,10 @@ class ISTSegmentationWriter(BasePredictionWriter):
         dm = trainer.datamodule
         parts = pl.scan_parquet(self.parts_directory / "*.parquet")
 
-        # thresholds from the assigned transcripts' (gene, similarity) only
-        assigned = (
-            parts
-            .filter(pl.col(bd_fields.cell_encoding) >= 0)
-            .select(pl.col(tx_fields.feature).cast(pl.UInt16), "segger_similarity")
-            .collect(engine="streaming")
-        )
-        logger.info(f"Finding per-gene similarity thresholds, using {len(assigned)/1e6:.1f}M transcripts...")
-        thresholds = self.feature_thresholds(assigned, logger).with_columns(
-            pl.col(tx_fields.feature).cast(pl.Int64))
-        del assigned
+        logger.info("Finding per-gene similarity thresholds...")
+        thresholds = self.thresholds_from_parts(
+            parts.filter(pl.col(bd_fields.cell_encoding) >= 0),
+        ).with_columns(pl.col(tx_fields.feature).cast(pl.Int64))
 
         # same columns as the in-memory path, streamed to the output file
         cells = pl.from_pandas(dm.ad.obs[[bd_fields.id, bd_fields.cell_encoding]]).select(

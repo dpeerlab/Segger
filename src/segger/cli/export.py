@@ -97,8 +97,8 @@ _MinCounts = Annotated[
     int,
     Parameter(
         group=_group_opts,
-        help="Drop cells with fewer than this many assigned transcripts from the table/anndata "
-        "(must be >= 3 for spatialdata, since boundaries need >= 3 points).",
+        help="Drop cells with fewer than this many assigned transcripts from every element: their transcripts "
+        "get exceeds_min_counts=False and filtered=False (must be >= 3, since boundaries need >= 3 points).",
     ),
 ]
 
@@ -220,8 +220,15 @@ def _merge_sdata_transcripts(sdata_tx: dd.DataFrame, tx: pl.DataFrame) -> dd.Dat
         "segger_similarity": "segger_similarity",
         "similarity_threshold": "segger_similarity_threshold",
         "converged": "segger_converged",
+        "exceeds_min_counts": "segger_exceeds_min_counts",
         "filtered": "segger_filtered",
     }
+
+    # cell id only where filtered, so it means the same as in the table/boundaries
+    tx = tx.with_columns(
+        pl.when(pl.col("filtered")).then(pl.col("segger_cell_id")).alias("segger_cell_id_assigned")
+    )
+    map_columns["segger_cell_id_assigned"] = "segger_cell_id_assigned"
 
     # rename
     tx = tx.rename(map_columns).select(row_index, *map_columns.values()).to_pandas()
@@ -325,16 +332,17 @@ def export(
     sdata_transcripts_name: _SdataTranscriptsName = "transcripts",
     sdata_cell_boundaries_name: _SdataCellBoundariesName = "cell_boundaries_segger",
     sdata_table_name: _SdataTableName = "table_segger",
-    min_counts: _MinCounts = 10,
+    min_counts: _MinCounts = 3,
 ):
     """Write a segger segmentation as scverse SpatialData elements (anndata, transcripts-filtered, boundaries, spatialdata, xeniumranger)."""
     selected = elements or _DEFAULT_ELEMENTS
 
+    if min_counts < 3:
+        # cell boundaries need >= 3 transcripts to form a polygon; a lower cutoff leaves cells without one
+        raise ValueError("--min-counts must be >= 3: boundaries need >= 3 transcripts to form a polygon.")
+
     sdata = None
     if "spatialdata" in selected:
-        if min_counts < 3:
-            # cell boundaries need >= 3 transcripts to form a polygon; a lower table cutoff leaves cells without one
-            raise ValueError("--min-counts must be >= 3 for spatialdata: boundaries need >= 3 transcripts to form a polygon.")
         if sdata_path is None:
             raise ValueError("--sdata is required when exporting 'spatialdata'.")
         import spatialdata as sd
@@ -349,11 +357,17 @@ def export(
 
     # load tx
     tx = load_transcripts(segmentation_path, source_path)
+
+    # cells with < min_counts filtered transcripts are dropped from every element
+    n_filtered = pl.col("filtered").sum().over("segger_cell_id")
+    tx = tx.with_columns(
+        (pl.col("segger_cell_id").is_not_null() & (n_filtered >= min_counts)).alias("exceeds_min_counts")
+    ).with_columns((pl.col("filtered") & pl.col("exceeds_min_counts")).alias("filtered"))
     tx_filtered = tx.filter(pl.col("filtered"))
 
     # None (default): tx stays unfiltered, tx_filtered stays filtered; explicit True/False overrides both
     if include_all_transcripts is False:
-        tx = tx.filter(pl.col("filtered"))
+        tx = tx_filtered
     if include_all_transcripts:
         tx_filtered = tx
 
@@ -364,7 +378,7 @@ def export(
     gdf = None
     if "boundaries" in selected or "spatialdata" in selected or "xeniumranger" in selected:
         from ..export import generate_boundaries
-        gdf = generate_boundaries(tx_filtered, cell_id="segger_cell_id", method=method, smoothing=chaikin_iterations)
+        gdf = generate_boundaries(tx_filtered.drop_nulls("segger_cell_id"), cell_id="segger_cell_id", method=method, smoothing=chaikin_iterations)
 
     adata = None
     if "anndata" in selected or "spatialdata" in selected:
@@ -375,11 +389,12 @@ def export(
             z="z",
             area=gdf.geometry.area if gdf is not None else None,
             region=sdata_cell_boundaries_name,
-            min_counts=min_counts,
         )
-        # keep only cells that produced a boundary polygon, so the table annotates only real shapes
-        if gdf is not None:
-            adata = adata[adata.obs_names.isin(gdf.index)].copy()
+
+    # same cells everywhere; boundaries can only miss the degenerate cells generate_boundaries warns about
+    cells = set(tx_filtered["segger_cell_id"].drop_nulls())
+    assert adata is None or set(adata.obs_names) == cells
+    assert gdf is None or set(gdf.index) <= cells
 
     # save outputs
     if "transcripts-filtered" in selected:

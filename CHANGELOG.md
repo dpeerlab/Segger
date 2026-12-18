@@ -1,5 +1,38 @@
 # Changelog
 
+## [1.1.0] - 2026-12-18
+
+Adds support for 10x Atera, keeps the cells consistent across exported elements, and makes the
+Docker image work with nf-core/spatialxe.
+
+### Added
+- `10x_atera` platform: reads Atera `transcripts.zarr.zip` and `cells.zarr.zip` directly (#123).
+- `segger export`: an `exceeds_min_counts` column, folded into `filtered`, and for `spatialdata`
+  a `segger_cell_id_assigned` column that is null where `filtered` is False (#124).
+- Docker and Apptainer images ship `procps` and set `CUPY_CACHE_DIR`, so nf-core/spatialxe can run
+  them (#119).
+
+### Changed
+- Xenium and Atera readers merge multiple nuclei in one cell into a single polygon: the concave
+  hull of all nuclei, unioned with the nuclei. Single-nucleus cells are unchanged (#123).
+- The Docker image no longer has a `segger` entrypoint: run
+  `docker run <image> segger segment ...` (#119).
+- When several platforms match an input directory, the error names them and asks for
+  `--platform` (#126).
+- Docs cite the bioRxiv preprint (v3) instead of the methods description PDF, which is removed.
+
+### Fixed
+- `segger export` elements share one set of cells: `--min-counts` (default 3) applies to all
+  elements, not only `spatialdata` (#124).
+- `segger segment` no longer fails on gene panels smaller than `--node-representation-dim`
+  (default 128). Both PCAs cap their components to the numbers of genes and cells and warn when
+  they do; the model width is unchanged (#121).
+
+Thanks to @enric-bazz for reporting #120 and fixing it in #121, to @nilchia and @LazDaria for
+reporting #122, and to @EliHei2 for the platform-detection idea in #64.
+
+[1.1.0]: https://github.com/dpeerlab/segger/releases/tag/v1.1.0
+
 ## [1.0.0] - 2026-11-19
 
 First stable release with `cuspa` acceleration, scaling to atera-scale datasets and integrating

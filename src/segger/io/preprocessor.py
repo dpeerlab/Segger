@@ -9,6 +9,9 @@ import geopandas as gpd
 import polars as pl
 import pyarrow.parquet as pq
 import pandas as pd
+import numpy as np
+import shapely
+import zarr
 import json
 import csv
 import warnings
@@ -18,6 +21,7 @@ from .cosmx import get_cosmx_polygons
 from .utils import (
     contours_to_polygons,
     fix_invalid_geometry,
+    merge_polygons_per_id,
 )
 from .fields import (
     MerscopeTranscriptFields,
@@ -27,6 +31,8 @@ from .fields import (
     XeniumTranscriptFields,
     XeniumTranscriptFieldsV1,
     XeniumBoundaryFields,
+    AteraTranscriptFields,
+    AteraBoundaryFields,
     CosMxTranscriptFields,
     CosMxBoundaryFields,
     SopaTranscriptFields,
@@ -713,6 +719,9 @@ class XeniumPreprocessor(ISTPreprocessor):
                     f"directory matching {pat}, but found {num_matches}."
                 )
 
+    def _scan_transcripts(self) -> pl.LazyFrame:
+        return pl.scan_parquet(self.data_dir / self.tx_fields.filename, parallel='row_groups')
+
     @cached_property
     def transcripts(self) -> pl.DataFrame:
 
@@ -722,10 +731,7 @@ class XeniumPreprocessor(ISTPreprocessor):
 
         return (
             # Read in lazily
-            pl.scan_parquet(
-                self.data_dir / raw.filename,
-                parallel='row_groups'
-            )
+            self._scan_transcripts()
             # Add numeric index at beginning
             .with_row_index(name=std.row_index)
             # Cast binary columns to string (Some Xenium parquet stores these as binary)
@@ -778,12 +784,18 @@ class XeniumPreprocessor(ISTPreprocessor):
 
         # Read in flat vertices and convert to geometries
         bd = pl.read_parquet(filepath, parallel='row_groups')
-        bd = contours_to_polygons(
+        # a new polygon starts where cell_id or label_id changes; needed to combine multiple nuclei of one cell (shared cell_id) below
+        keys = [raw.id] + ([raw.label_id] if raw.label_id in bd.columns else [])
+        start = pl.any_horizontal([pl.col(k) != pl.col(k).shift() for k in keys]).fill_null(True)
+        start = bd.select(start).to_series()
+        polygons = contours_to_polygons(
             x=bd[raw.x].to_numpy(),
             y=bd[raw.y].to_numpy(),
-            ids=bd[raw.id].to_numpy(),
+            ids=start.cum_sum().to_numpy(),
         )
-        bd = fix_invalid_geometry(bd)
+        polygons = fix_invalid_geometry(polygons)
+        polygons.index = bd[raw.id].to_numpy()[start.to_numpy()]
+        bd = merge_polygons_per_id(polygons)
         # Standardize cell ids and types
         bd[std.boundary_type] = boundary_type
         return bd
@@ -842,6 +854,86 @@ class XeniumPreprocessorV1(XeniumPreprocessor):
     tx_fields = XeniumTranscriptFieldsV1()
     bd_fields = XeniumBoundaryFields()
     sw_version = lambda version: version[0] == 1
+
+
+@register_preprocessor("10x_atera")
+class AteraPreprocessor(XeniumPreprocessor):
+    """
+    Preprocessor for 10x Genomics Atera datasets, read directly from
+    `transcripts.zarr.zip` and `cells.zarr.zip`.
+    """
+
+    tx_fields = AteraTranscriptFields()
+    bd_fields = AteraBoundaryFields()
+
+    @classmethod
+    def _validate_directory(
+        cls,
+        data_dir: Path,
+        transcript_field_overrides: dict | None = None,
+        boundary_field_overrides: dict | None = None,
+    ):
+        tx_fields, bd_fields = cls._resolve_fields(
+            transcript_field_overrides, boundary_field_overrides
+        )
+        for name in ['experiment.spatial', tx_fields.filename, bd_fields.cell_filename]:
+            if not (data_dir / name).is_file():
+                raise IOError(f"Atera sample directory must contain '{name}'.")
+
+    @staticmethod
+    def _open_zarr(path: Path) -> zarr.Group:
+        return zarr.open_group(zarr.storage.ZipStore(path, mode='r'), mode='r')
+
+    @staticmethod
+    def _cell_id_str(ids: np.ndarray, null_cell_id: str) -> pl.Series:
+        # Atera cell ids are (prefix, suffix) uint32 pairs; unassigned is all 0xFFFFFFFF
+        return pl.DataFrame({'p': ids[:, 0], 's': ids[:, 1]}).select(
+            pl.when(pl.col('p') == np.iinfo(np.uint32).max)
+            .then(pl.lit(null_cell_id))
+            .otherwise(pl.concat_str(['p', pl.lit('-'), 's']))
+        ).to_series()
+
+    def _scan_transcripts(self) -> pl.LazyFrame:
+        raw = self.tx_fields
+        tx = self._open_zarr(self.data_dir / raw.filename)
+        genes = pl.Series(tx.attrs['codeword_gene_names'])
+        chunks = []
+        for key in tx['grid'].attrs['grid_keys']:
+            chunk = tx['grid'][key]
+            location = chunk['location'][:]
+            chunks.append(pl.DataFrame({
+                raw.x: location[:, 0],
+                raw.y: location[:, 1],
+                raw.feature: genes.gather(pl.Series(chunk['codeword_identity'][:, 0])),
+                raw.cell_id: self._cell_id_str(chunk['cell_id'][:], raw.null_cell_id),
+                raw.compartment: chunk['overlaps_nucleus'][:, 0],
+                raw.quality: chunk['quality_score'][:, 0].astype(np.float32),
+            }))
+        return pl.concat(chunks).lazy()
+
+    def _get_boundaries(
+        self,
+        filepath: Path,
+        boundary_type: str
+    ) -> gpd.GeoDataFrame:
+        cells = self._open_zarr(filepath)
+        polygon_set = cells['polygon_sets'][
+            str(cells.attrs['polygon_set_names'].index(boundary_type))
+        ]
+        # vertices are (n_polygons, 2 * max_vertices) interleaved x, y in microns
+        num_vertices = polygon_set['num_vertices'][:]
+        vertices = polygon_set['vertices'][:].reshape(len(num_vertices), -1, 2)
+        keep = np.arange(vertices.shape[1]) < num_vertices[:, None]
+        polygons = shapely.polygons(shapely.linearrings(
+            vertices[keep],
+            indices=np.repeat(np.arange(len(num_vertices)), num_vertices),
+        ))
+        cell_ids = self._cell_id_str(cells['cell_id'][:], self.tx_fields.null_cell_id)
+        bd = fix_invalid_geometry(gpd.GeoDataFrame(geometry=polygons))
+        bd.index = cell_ids.to_numpy()[polygon_set['cell_index'][:]]
+        bd = merge_polygons_per_id(bd)
+        bd[StandardBoundaryFields().boundary_type] = boundary_type
+        return bd
 
 
 @register_preprocessor("vizgen_merscope")
@@ -1377,10 +1469,10 @@ def _infer_platform(
             f"Could not infer platform from data directory: {err_str}."
         )
     elif len(matches) > 1:
-        conflicting_platforms = ", ".join(matches)
+        conflicting_platforms = " or ".join(f"'{m}'" for m in matches)
         raise ValueError(
-            f"Ambiguous data directory: Multiple platforms match: "
-            f"{conflicting_platforms}."
+            f"Ambiguous data directory: not sure if this is {conflicting_platforms}. "
+            f"Choose one with `--platform <platform>`."
         )
     return matches[0]
 

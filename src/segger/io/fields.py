@@ -50,6 +50,19 @@ class XeniumBoundaryFields:
     x: str = 'vertex_x'
     y: str = 'vertex_y'
     id: str = 'cell_id'
+    label_id: str = 'label_id'
+
+
+# Atera stores transcripts and polygons as zipped zarr; the reader builds Xenium-style columns from them.
+@dataclass
+class AteraTranscriptFields(XeniumTranscriptFields):
+    filename: str = 'transcripts.zarr.zip'
+    filter_substrings = XeniumTranscriptFields.filter_substrings + ['Intergenic_Region*']
+
+@dataclass
+class AteraBoundaryFields(XeniumBoundaryFields):
+    cell_filename: str = 'cells.zarr.zip'
+    nucleus_filename: str = 'cells.zarr.zip'
 
 
 # TODO: Add description

@@ -7,12 +7,14 @@ import shutil
 
 import numpy as np
 import polars as pl
+import pyarrow as pa
+import pyarrow.compute as pc
 import pyarrow.parquet as pq
 import torch
-import zarr
 
 from .csr import index_to_ptr
 from .tiling import Tiling
+from ..io import TrainingTranscriptFields
 
 logger = logging.getLogger(__name__)
 
@@ -78,12 +80,14 @@ class TileStore:
 
 
 class DiskTileStore(TileStore):
-    """`TileStore` whose transcript columns live in a zarr store on disk.
+    """`TileStore` whose transcript columns live in parquet on disk.
 
-    Built by `build_disk_store`: 'tx' columns are stored in tile order, so a
-    tile is a contiguous slice read on demand; 'bd' (one row per cell) stays
-    in memory. Each process opens the zarr arrays itself, on first read:
-    zarr's I/O thread does not survive the fork into dataloader workers.
+    Built by `build_disk_store`: 'tx' rows (`transcript_columns` output, with
+    the cell encoding remapped to the tile-ordered 'bd' rows) are stored in
+    tile order, so a tile is a contiguous slice read on demand; 'bd' (one
+    row per cell) stays in memory. Reads use pyarrow, not polars: polars'
+    thread pool deadlocks in dataloader workers forked after the parent used
+    it. Each process opens the files itself, on first read.
     """
 
     def __init__(
@@ -100,15 +104,36 @@ class DiskTileStore(TileStore):
         self.ptr = {'tx': tx_ptr, 'bd': bd_ptr}
         self._ptr = {nt: p.tolist() for nt, p in self.ptr.items()}
         self.perm = {'bd': bd_perm}
-        self._arrays, self._pid = None, None
+        # every row group of every file, in row order: (file, group, first row)
+        self._files = sorted(self.directory.glob('*.parquet'))
+        self._groups = [
+            (f, g, md.row_group(g).num_rows)
+            for f, path in enumerate(self._files)
+            for md in [pq.read_metadata(path)]
+            for g in range(md.num_row_groups)
+        ]
+        self._group_start = np.cumsum([0] + [n for *_, n in self._groups])
+        self._schema = pq.read_schema(self._files[0])
+        self._handles, self._pid = None, None
 
-    @property
-    def arrays(self) -> dict:
+    def _handle(self, f: int) -> pq.ParquetFile:
         if self._pid != os.getpid():
-            root = zarr.open_group(self.directory, mode='r')
-            self._arrays = {name: arr for name, arr in root.arrays()}
-            self._pid = os.getpid()
-        return self._arrays
+            self._handles, self._pid = {}, os.getpid()
+        if f not in self._handles:
+            self._handles[f] = pq.ParquetFile(self._files[f])
+        return self._handles[f]
+
+    def _read_rows(self, start: int, end: int) -> pa.Table:
+        """Rows `[start, end)`, from the row groups that hold them."""
+        g0 = int(np.searchsorted(self._group_start, start, 'right')) - 1
+        g1 = int(np.searchsorted(self._group_start, end, 'left'))
+        by_file = {}
+        for f, g, _ in self._groups[g0:g1]:
+            by_file.setdefault(f, []).append(g)
+        table = pa.concat_tables(
+            self._handle(f).read_row_groups(gs) for f, gs in by_file.items()
+        )
+        return table.slice(start - int(self._group_start[g0]), end - start)
 
     def read(self, nt, tiles):
         if nt != 'tx':
@@ -122,11 +147,34 @@ class DiskTileStore(TileStore):
                 runs[-1][1] = e
             else:
                 runs.append([s, e])
-        cols = {
-            name: torch.from_numpy(np.concatenate([arr[s:e] for s, e in runs]))
-            for name, arr in self.arrays.items()
-        }
-        return ids, cols
+        table = pa.concat_tables(
+            [self._schema.empty_table()]
+            + [self._read_rows(s, e) for s, e in runs if e > s]
+        )
+        return ids, arrow_transcript_tensors(table)
+
+
+_SIGNED = {np.dtype(u): np.dtype(i) for u, i in [
+    (np.uint8, np.int16), (np.uint16, np.int32), (np.uint32, np.int64), (np.uint64, np.int64),
+]}
+
+
+def arrow_transcript_tensors(table: pa.Table) -> dict[str, torch.Tensor]:
+    """`transcript_tensors` of a pyarrow table, without polars."""
+    f = TrainingTranscriptFields()
+
+    def col(name, array=None):
+        values = (table[name] if array is None else array).to_numpy()
+        # widen unsigned ints as polars' `to_torch` does (copies: arrow is read-only)
+        return torch.from_numpy(values.astype(_SIGNED.get(values.dtype, values.dtype)))
+
+    return {
+        'x': col(f.gene_encoding),
+        'cluster': col(f.gene_cluster),
+        'index': col(f.row_index),
+        'pos': torch.stack([col(f.x), col(f.y)], dim=1),
+        'bd_idx': col(f.cell_encoding, pc.fill_null(pc.cast(table[f.cell_encoding], pa.int32()), -1)),
+    }
 
 
 def build_disk_store(
@@ -134,18 +182,17 @@ def build_disk_store(
     bd_nodes: dict[str, torch.Tensor],
     max_tile_size: int,
     directory: Path,
-    batch_size: int = 50_000_000,
     bucket_size: int = 100_000_000,
-    chunk_size: int = 2 ** 16,
+    row_group_size: int = 2 ** 16,
 ) -> tuple[DiskTileStore, "QuadTreeTiling"]:
-    """Tile transcripts streamed from parquet into a tile-ordered zarr store.
+    """Tile transcripts streamed from parquet into a tile-ordered parquet store.
 
     Memory stays at about one batch or one bucket of rows:
     1. A quadtree is built on a sample of positions (with the full extent).
-    2. One pass labels each batch of transcripts with its tile and appends
-       the rows to a bucket file; buckets are contiguous ranges of tiles.
-    3. Each bucket is sorted by tile (stably: rows keep their order within
-       a tile, as in `TileStore`) and written to its place in the store.
+    2. One streaming pass labels each transcript with its tile and sinks the
+       rows to parquet partitioned by bucket (a contiguous range of tiles).
+    3. Each bucket is sorted by tile (rows keep their input order within a
+       tile, as in `TileStore`) and written as the next file of the store.
     Empty leaves are dropped from the tiling, as in `QuadTreeTiling`.
 
     Parameters
@@ -157,13 +204,11 @@ def build_disk_store(
     max_tile_size : int
         Quadtree leaf capacity, in nodes.
     directory : Path
-        Where the zarr store (and temporary bucket files) go.
+        Where the store (and temporary bucket files) go.
     """
     from .tiling import QuadTreeTiling
-    from .utils.nodes import transcript_tensors
     from ..geometry import quadtree_leaf_bounds
     from ..geometry.quadtree import MAX_QUADTREE_POINTS
-    from ..io import TrainingTranscriptFields
 
     tx_fields = TrainingTranscriptFields()
     directory = Path(directory)
@@ -174,6 +219,7 @@ def build_disk_store(
 
     # 1. quadtree from a sample, with the extent of all positions
     lf = pl.scan_parquet(columns_path)
+    schema = lf.collect_schema()
     stats = lf.select(
         pl.len().alias('n'),
         pl.col(tx_fields.x).min().alias('x0'), pl.col(tx_fields.y).min().alias('y0'),
@@ -204,29 +250,27 @@ def build_disk_store(
     n_buckets = int(tile_bucket.max()) + 1
     del sample, est, before
 
-    # 2. label batches and append rows to their bucket's files
+    # 2. label rows and sink them to parquet partitioned by bucket
+    def label(xy: pl.Series) -> pl.Series:
+        return pl.Series(tiling.label(xy.struct.unnest().to_torch()).numpy().astype(np.int32))
+
+    lf.with_row_index('_row').with_columns(
+        pl.struct(tx_fields.x, tx_fields.y)
+        .map_batches(label, return_dtype=pl.Int32, is_elementwise=True)
+        .alias('_label'),
+    ).sink_parquet(
+        pl.PartitionBy(
+            buckets_dir,
+            key={'_bucket': pl.col('_label').map_batches(
+                lambda s: pl.Series(tile_bucket[s.to_numpy()]),
+                return_dtype=pl.Int64, is_elementwise=True,
+            )},
+        ),
+        mkdir=True, engine='streaming',
+    )
+    per_tile = pl.scan_parquet(buckets_dir, hive_partitioning=True).group_by('_label').len().collect(engine='streaming')
     counts = torch.zeros(n_tiles, dtype=torch.int64)
-    dtypes, shapes = {}, {}
-    pf = pq.ParquetFile(columns_path)
-    for batch in pf.iter_batches(batch_size=batch_size):
-        cols = transcript_tensors(pl.from_arrow(batch))
-        labels = tiling.label(cols['pos'])
-        counts += torch.bincount(labels, minlength=n_tiles)
-        cols = {k: v.numpy() for k, v in cols.items()}
-        cols['label'] = labels.numpy().astype(np.int32)
-        dtypes = {k: v.dtype for k, v in cols.items()}
-        shapes = {k: v.shape[1:] for k, v in cols.items()}
-        bucket = tile_bucket[cols['label']]
-        order = np.argsort(bucket, kind='stable')
-        bounds_b = np.searchsorted(bucket[order], np.arange(n_buckets + 1))
-        for b in range(n_buckets):
-            rows = order[bounds_b[b]:bounds_b[b + 1]]
-            if len(rows) == 0:
-                continue
-            for name, values in cols.items():
-                with open(buckets_dir / f'{b}.{name}', 'ab') as f:
-                    values[rows].tofile(f)
-        logger.debug(f"Bucketed {int(counts.sum()):,}/{n_tx:,} transcripts")
+    counts[per_tile['_label'].to_torch().long()] = per_tile['len'].to_torch().long()
 
     # drop empty leaves (counting cells too) and relabel
     bd_labels = tiling.label(bd_pos)
@@ -243,38 +287,24 @@ def build_disk_store(
     bd_nodes = {k: v[bd_perm] for k, v in bd_nodes.items()}
     new_pos = torch.empty_like(bd_perm)
     new_pos[bd_perm] = torch.arange(len(bd_perm))
-    new_pos = new_pos.numpy()
 
-    # 3. sort each bucket by tile and write it to its place in the store
-    root = zarr.open_group(directory / 'tx', mode='w')
-    arrays = {
-        name: root.create_array(
-            name, shape=(n_tx, *shapes[name]), dtype=dtypes[name],
-            chunks=(chunk_size, *shapes[name]), shards=(chunk_size * 16, *shapes[name]),
-            compressors=None, fill_value=0,
-        )
-        for name in dtypes if name != 'label'
-    }
-    offset = 0
+    # 3. sort each bucket by tile (by input order within a tile, as in
+    # `TileStore`) and write it as the next file of the store
+    tx_dir = directory / 'tx'
+    tx_dir.mkdir()
+    ce = tx_fields.cell_encoding
+    buckets = pl.scan_parquet(buckets_dir, hive_partitioning=True)
     for b in range(n_buckets):
-        path = buckets_dir / f'{b}.label'
-        if not path.exists():
-            continue
-        label = relabel[np.fromfile(path, dtype=np.int32)]
-        order = np.argsort(label, kind='stable')
-        n = len(order)
-        for name, arr in arrays.items():
-            file = buckets_dir / f'{b}.{name}'
-            values = np.fromfile(file, dtype=dtypes[name]).reshape(-1, *shapes[name])[order]
-            if name == 'bd_idx':
-                values = np.where(values >= 0, new_pos[np.maximum(values, 0)], -1).astype(values.dtype)
-            arr[offset:offset + n] = values
-            file.unlink()
-        path.unlink()
-        offset += n
-        logger.debug(f"Wrote {offset:,}/{n_tx:,} transcripts to the tile store")
+        (
+            buckets.filter(pl.col('_bucket') == b).sort('_label', '_row')
+            .with_columns(pl.lit(pl.Series(new_pos.numpy())).gather(pl.col(ce)).cast(schema[ce]).alias(ce))
+            .drop('_row', '_label', '_bucket')
+            .sink_parquet(tx_dir / f'{b:06d}.parquet', row_group_size=row_group_size)
+        )
+        logger.debug(f"Wrote bucket {b + 1}/{n_buckets} to the tile store")
+    offset = pl.scan_parquet(tx_dir).select(pl.len()).collect().item()
     assert offset == n_tx == int(tx_ptr[-1]), (offset, n_tx, int(tx_ptr[-1]))
     shutil.rmtree(buckets_dir)
 
-    store = DiskTileStore(directory / 'tx', tx_ptr, bd_nodes, bd_ptr, bd_perm)
+    store = DiskTileStore(tx_dir, tx_ptr, bd_nodes, bd_ptr, bd_perm)
     return store, tiling

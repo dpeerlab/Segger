@@ -10,14 +10,14 @@ Cell segmentation for imaging-based spatial transcriptomics as graph-based trans
 
    Segger is a graph neural network (GNN)-based method that formulates cell segmentation in imaging-based spatial transcriptomics (iST) as a problem of transcript–cell assignment. Rather than relying solely on geometric proximity, Segger assumes that a transcript belongs to a cell if it is consistent both with its local spatial context and with the gene expression programs that define cell identity, as captured in a shared latent representation.
 
-   -- `Heidari, Moorman, et al., segger methods description <https://github.com/dpeerlab/segger/blob/main/segger_methods.pdf>`_
+   -- `Heidari, Moorman, et al. (2025) <https://www.biorxiv.org/content/10.1101/2025.03.14.643160v3>`_
 
 .. note::
 
    This release uses `cuspa <https://github.com/NVIDIA/cuspa>`_, which we developed together with NVIDIA, to support atera-scale,
    billion-transcript whole-transcriptome datasets. It requires CUDA 13 and Python 3.13.
 
-`Methods description <https://github.com/dpeerlab/segger/blob/main/segger_methods.pdf>`_ | `GitHub <https://github.com/dpeerlab/segger>`_
+`Preprint <https://www.biorxiv.org/content/10.1101/2025.03.14.643160v3.full.pdf>`_ | `GitHub <https://github.com/dpeerlab/segger>`_
 
 Contributing
 ------------
@@ -29,16 +29,16 @@ Citation
 
 If you use segger in your research, please cite:
 
-    Heidari, E., Moorman, A., et al. Segger: Fast and accurate cell segmentation of imaging-based spatial transcriptomics data. Methods description (2026). https://github.com/dpeerlab/segger/blob/main/segger_methods.pdf
+    Heidari, E., Moorman, A., et al. Segger: Fast and accurate cell segmentation of imaging-based spatial transcriptomics data. *bioRxiv* (2025). https://doi.org/10.1101/2025.03.14.643160
 
 .. code-block:: bibtex
 
-   @misc{heidari2026segger,
+   @article{heidari2025segger,
      title={Segger: Fast and accurate cell segmentation of imaging-based spatial transcriptomics data},
      author={Heidari, Elyas and Moorman, Andrew and others},
-     note={Methods description},
-     year={2026},
-     howpublished={\url{https://github.com/dpeerlab/segger/blob/main/segger_methods.pdf}}
+     journal={bioRxiv},
+     year={2025},
+     doi={10.1101/2025.03.14.643160}
    }
 
 

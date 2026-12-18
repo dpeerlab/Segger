@@ -13,7 +13,7 @@ Cell segmentation for imaging-based spatial transcriptomics as graph-based trans
 
 > Segger is a graph neural network (GNN)-based method that formulates cell segmentation in imaging-based spatial transcriptomics (iST) as a problem of transcript–cell assignment. Rather than relying solely on geometric proximity, Segger assumes that a transcript belongs to a cell if it is consistent both with its local spatial context and with the gene expression programs that define cell identity, as captured in a shared latent representation.
 >
-> — [Heidari, Moorman, et al., segger methods description](segger_methods.pdf)
+> — [Heidari, Moorman, et al. (2025)](https://www.biorxiv.org/content/10.1101/2025.03.14.643160v3)
 
 > [!NOTE]
 > This release uses [`cuspa`](https://github.com/NVIDIA/cuspa), which we developed together with NVIDIA, to support atera-scale,
@@ -61,20 +61,20 @@ If you run into a problem, first check the [GitHub issues](https://github.com/dp
 
 See [CONTRIBUTING.md](CONTRIBUTING.md).
 
-## Methods description
+## Preprint
 
-[Heidari, E., Moorman, A., et al. Segger: Fast and accurate cell segmentation of imaging-based spatial transcriptomics data. Methods description (2026).](segger_methods.pdf)
+[Heidari, E., Moorman, A., et al. Segger: Fast and accurate cell segmentation of imaging-based spatial transcriptomics data. *bioRxiv* (2025).](https://www.biorxiv.org/content/10.1101/2025.03.14.643160v3.full.pdf)
 
 ## Citation
 
 If you use segger in your research, please cite:
 
 ```bibtex
-@misc{heidari2026segger,
+@article{heidari2025segger,
   title={Segger: Fast and accurate cell segmentation of imaging-based spatial transcriptomics data},
   author={Heidari, Elyas and Moorman, Andrew and others},
-  note={Methods description},
-  year={2026},
-  howpublished={\url{https://github.com/dpeerlab/segger/blob/main/segger_methods.pdf}}
+  journal={bioRxiv},
+  year={2025},
+  doi={10.1101/2025.03.14.643160}
 }
 ```

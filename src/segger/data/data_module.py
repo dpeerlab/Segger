@@ -6,7 +6,7 @@ from torch_geometric.transforms import BaseTransform
 from torch_geometric.utils import negative_sampling
 from lightning.pytorch import LightningDataModule
 from torchvision.transforms import Compose
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Literal
 import scanpy as sc
 from pathlib import Path
@@ -18,8 +18,7 @@ import scanpy as sc
 
 from .tile_dataset import (
     TileFitDataset,
-    TilePredictDataset, 
-    DynamicBatchSamplerPatch
+    TilePredictDataset,
 )
 from ..io.preprocessor import StandardPreprocessor, describe_platforms
 from ..io import (
@@ -27,7 +26,11 @@ from ..io import (
     StandardBoundaryFields, 
     get_preprocessor
 )
-from .utils import setup_anndata, setup_heterodata
+from .utils import (
+    setup_anndata, setup_nodes, prepare_boundaries, prediction_geometry,
+    transcript_columns, boundary_tensors,
+)
+from .tile_store import TileStore, build_disk_store
 from .tiling import QuadTreeTiling, SquareTiling
 from .partition import PartitionSampler
 
@@ -91,8 +94,9 @@ class ISTDataModule(LightningDataModule):
     platform : str or None, default=None
         Input platform (e.g. "10x_xenium", "standard"). Inferred from the
         input directory if None. Ignored for in-memory inputs (standard format).
-    num_workers : int, default=8
-        Number of workers for DataLoader processes.
+    num_workers : int, default=os.process_cpu_count()
+        Number of workers for DataLoader processes; defaults to the CPUs
+        available to this process (respects affinity, e.g. SLURM's `-c`).
     cells_representation_mode : {"pca", "morphology"}, default="pca"
         Feature representation used for cell embeddings.
     cells_embedding_size : int or None, default=128
@@ -156,10 +160,18 @@ class ISTDataModule(LightningDataModule):
         `prediction_graph_mode="cell"`, so the file defines the prediction
         polygons, one per training cell. Without `transcripts`,
         `platform="standard"` is needed for standard-format directories.
+    low_memory : bool, default=False
+        Stream transcripts instead of loading them: counts and node columns
+        are computed with polars' streaming engine, and the tile store is
+        written to `scratch_directory` (zarr) and read tile by tile. For
+        datasets too large for memory; adaptive tiling only.
+    scratch_directory : Path or None, default=None
+        Directory for the on-disk tile store and other intermediates of
+        `low_memory` mode (required with it).
     """
     input_directory: Path | None
     platform: str | None = None
-    num_workers: int = 8
+    num_workers: int = field(default_factory=os.process_cpu_count)
     cells_representation_mode: Literal["pca", "morphology"] = "pca"
     cells_embedding_size: int | None = 128
     cells_min_counts: int = 10
@@ -189,6 +201,8 @@ class ISTDataModule(LightningDataModule):
     debug_dir: Path | None = None
     transcripts: "pl.DataFrame | pd.DataFrame | str | Path | None" = None
     boundaries: "gpd.GeoDataFrame | str | Path | None" = None
+    low_memory: bool = False
+    scratch_directory: Path | None = None
     
     def __post_init__(self):
         """TODO: Description
@@ -222,6 +236,13 @@ class ISTDataModule(LightningDataModule):
             raise ValueError(
                 "`input_directory` is required unless `platform` is 'standard' (or the inputs are in memory)."
             )
+        if self.low_memory:
+            if self.scratch_directory is None:
+                raise ValueError("`low_memory` needs a `scratch_directory` for the on-disk tile store.")
+            if self.tiling_mode != "adaptive":
+                raise ValueError("`low_memory` supports only `tiling_mode='adaptive'`.")
+            self.scratch_directory = Path(self.scratch_directory)
+            self.scratch_directory.mkdir(parents=True, exist_ok=True)
 
         # setup logging
         self.logger = logging.getLogger(__name__)
@@ -279,12 +300,18 @@ class ISTDataModule(LightningDataModule):
                 transcript_field_overrides=tx_overrides,
                 boundary_field_overrides=bd_overrides,
             )
-        tx = self.tx = pp.transcripts
         bd = pp.boundaries
+        if self.low_memory:
+            # never loaded: every use of `tx` below streams from the input files
+            tx = pp.scan_transcripts()
+            any_ = lambda e: tx.select(e.any()).collect(engine="streaming").item()
+        else:
+            tx = self.tx = pp.transcripts
+            any_ = lambda e: tx.select(e.any()).item()
 
         # Fall back to cell mode when the data has no nucleus information
         if self.segmentation_graph_mode == "nucleus":
-            has_nuclear_tx = (tx[tx_fields.compartment] == tx_fields.nucleus_value).any()
+            has_nuclear_tx = any_(pl.col(tx_fields.compartment) == tx_fields.nucleus_value)
             has_nuclei = (bd[bd_fields.boundary_type] == bd_fields.nucleus_value).any()
             if not (has_nuclear_tx and has_nuclei):
                 self.logger.warning(
@@ -330,13 +357,20 @@ class ISTDataModule(LightningDataModule):
             compute_morphology=(self.cells_representation_mode == "morphology"),
             gene_corr_reference=gene_corr_reference,
             gene_missing_strategy=self.gene_missing_strategy,
-
+            low_memory=self.low_memory,
+        )
+        cells_embedding_key = (
+            'X_pca' if self.cells_representation_mode == 'pca' else 'X_morphology'
         )
 
-        self.logger.debug("Setting up HeteroData object...")
-        self.data = setup_heterodata(
+        if self.low_memory:
+            self._load_low_memory(tx, tx_mask, bd, cells_embedding_key)
+            self._finish_load(tx_fields)
+            return
+
+        self.logger.debug("Setting up node columns...")
+        self.nodes = setup_nodes(
             transcripts=tx,
-            boundaries=bd,
             adata=self.ad,
             segmentation_mask=tx_mask, # This is the original mask, which is correct
             cells_embedding_key=(
@@ -344,21 +378,71 @@ class ISTDataModule(LightningDataModule):
                 if self.cells_representation_mode == 'pca'
                 else 'X_morphology'
             ),
-            transcripts_graph_max_k=self.transcripts_graph_max_k,
-            transcripts_graph_max_dist=self.transcripts_graph_max_dist,
-            prediction_graph_mode=self.prediction_graph_mode,
-            prediction_graph_max_k=self.prediction_graph_max_k,
-            prediction_graph_buffer_ratio=self.prediction_graph_buffer_ratio,
+        )
+        # Fail early on bad prediction polygons
+        bd = prepare_boundaries(bd, self.ad, self.prediction_graph_mode)
+        self.geometry = prediction_geometry(
+            bd, self.prediction_graph_buffer_ratio, self.prediction_graph_mode,
         )
 
         if self.debug_dir is not None:
             self.logger.info(f"Saving processed data to {self.debug_dir / 'data.pt'}...")
-            torch.save(self.data, self.debug_dir / "data.pt")
+            torch.save({'nodes': self.nodes, 'geometry': self.geometry}, self.debug_dir / "data.pt")
 
-        # Tile graph dataset
+        self._setup_store()
+        self._finish_load(tx_fields)
+
+    def _load_low_memory(self, tx: pl.LazyFrame, tx_mask: pl.Expr, bd, cells_embedding_key: str):
+        """Node columns streamed to parquet, then tiled into an on-disk store."""
+        columns_path = self.scratch_directory / "transcript_columns.parquet"
+        self.logger.info(f"Streaming transcript node columns to {columns_path}...")
+        transcript_columns(tx, self.ad, tx_mask).sink_parquet(columns_path)
+
+        bd_nodes = boundary_tensors(self.ad, cells_embedding_key)
+        bd = prepare_boundaries(bd, self.ad, self.prediction_graph_mode)
+        self.geometry = prediction_geometry(
+            bd, self.prediction_graph_buffer_ratio, self.prediction_graph_mode,
+        )
+        if self.debug_dir is not None:
+            self.logger.info(f"Saving processed data to {self.debug_dir / 'data.pt'}...")
+            torch.save({'nodes': {'bd': bd_nodes}, 'geometry': self.geometry}, self.debug_dir / "data.pt")
+
+        self.logger.info(f"Writing tile store to {self.scratch_directory / 'tile_store'}...")
+        self.store, self.tiling = build_disk_store(
+            columns_path, bd_nodes, self.tiling_nodes_per_tile,
+            self.scratch_directory / "tile_store",
+        )
+        columns_path.unlink()
+        self.geometry = self.geometry.iloc[self.store.perm['bd'].numpy()].reset_index(drop=True)
+
+    def _finish_load(self, tx_fields):
+        """Objects needed by the lightning model (both loading paths)."""
+        self.tx_embedding = (
+            pl
+            .from_numpy(self.ad.varm['X_corr'])
+            .cast(pl.Float32)
+            .with_columns(
+                pl.Series(self.ad.var.index).alias(tx_fields.feature))
+        )
+        self.tx_similarity = torch.tensor(
+            self.ad.uns['gene_cluster_similarities'])
+        self.bd_similarity = torch.tensor(
+            self.ad.uns['cell_cluster_similarities'])
+        
+        if self.debug_dir is not None:
+            import pickle
+            self.logger.info(f"Saving training tiles to {self.debug_dir / 'tiles.pkl'}...")
+            with open(self.debug_dir / "tiles.pkl", "wb") as f:
+                pickle.dump(self.tiling.tiles, f)
+
+        self.logger.debug("Data loading is complete.")
+
+    def _setup_store(self):
+        """Tile the nodes and group them by tile; reorders `self.nodes` and
+        `self.geometry` (one geometry per 'bd' node) to the store's order."""
         node_positions = torch.vstack([
-            self.data['tx']['pos'],
-            self.data['bd']['pos'],
+            self.nodes['tx']['pos'],
+            self.nodes['bd']['pos'],
         ])
         self.logger.debug(
             f"Tiling graph: {len(node_positions)} positions, "
@@ -382,27 +466,9 @@ class ISTDataModule(LightningDataModule):
             raise ValueError(
                 f"Unrecognized tiling strategy: '{self.tiling_mode}'."
             )
-        
-        # Objects needed by lightning model
-        self.tx_embedding = (
-            pl
-            .from_numpy(self.ad.varm['X_corr'])
-            .cast(pl.Float32)
-            .with_columns(
-                pl.Series(self.ad.var.index).alias(tx_fields.feature))
-        )
-        self.tx_similarity = torch.tensor(
-            self.ad.uns['gene_cluster_similarities'])
-        self.bd_similarity = torch.tensor(
-            self.ad.uns['cell_cluster_similarities'])
-        
-        if self.debug_dir is not None:
-            import pickle
-            self.logger.info(f"Saving training tiles to {self.debug_dir / 'tiles.pkl'}...")
-            with open(self.debug_dir / "tiles.pkl", "wb") as f:
-                pickle.dump(self.tiling.tiles, f)
 
-        self.logger.debug("Data loading is complete.")
+        self.store = TileStore(self.nodes, self.tiling)
+        self.geometry = self.geometry.iloc[self.store.perm['bd'].numpy()].reset_index(drop=True)
 
     def setup(self, stage: str):
         """TODO: Description
@@ -412,13 +478,14 @@ class ISTDataModule(LightningDataModule):
                           f"{self.tiling_margin_training} µm...")
         if stage == "fit":
             self.fit_dataset = TileFitDataset(
-                data=self.data,
+                store=self.store,
                 tiling=self.tiling,
-                margin=self.tiling_margin_training,            
-                clone=True,  # Keep: Tiling removes edges needed in prediction
+                margin=self.tiling_margin_training,
+                max_k=self.transcripts_graph_max_k,
+                max_dist=self.transcripts_graph_max_dist,
             )
             # Setup training-validation split
-            n = self.fit_dataset._num_partitions
+            n = len(self.fit_dataset)
             indices = torch.randperm(n)
             split = int(self.training_fraction * n)
             self.train_indices = indices[:split]
@@ -427,9 +494,14 @@ class ISTDataModule(LightningDataModule):
         # Tile dataset (outer margin) for prediction
         if stage == "predict":
             self.predict_dataset = TilePredictDataset(
-                data=self.data,
+                store=self.store,
                 tiling=self.tiling,
                 margin=self.tiling_margin_prediction,
+                geometry=self.geometry,
+                max_k=self.transcripts_graph_max_k,
+                max_dist=self.transcripts_graph_max_dist,
+                prediction_max_k=self.prediction_graph_max_k,
+                mode=self.prediction_graph_mode,
             )
         
         # Setup
@@ -443,11 +515,10 @@ class ISTDataModule(LightningDataModule):
         """
         # Clean up data objects no longer needed
         if stage == "fit":
-            del self.fit_dataset.data, self.fit_dataset
+            del self.fit_dataset
             gc.collect()
 
         if stage == "predict":
-            # Note: 'self.predict_dataset.data' is not cloned; don't del
             del self.predict_dataset
 
     def train_dataloader(self):
@@ -457,6 +528,7 @@ class ISTDataModule(LightningDataModule):
             self.fit_dataset,
             max_num=self.edges_per_batch,
             mode="edge",
+            weights=self.fit_dataset.edge_bounds,
             subset=self.train_indices.clone(),
             shuffle=True,
         )
@@ -473,6 +545,7 @@ class ISTDataModule(LightningDataModule):
             self.fit_dataset,
             max_num=self.edges_per_batch,
             mode="edge",
+            weights=self.fit_dataset.edge_bounds,
             subset=self.val_indices.clone(),
             shuffle=False,
         )
@@ -485,17 +558,18 @@ class ISTDataModule(LightningDataModule):
     def predict_dataloader(self):
         """TODO: Description
         """
-        sampler = DynamicBatchSamplerPatch(
+        sampler = PartitionSampler(
             self.predict_dataset,
             max_num=self.edges_per_batch,
-            mode='edge',
+            mode="edge",
+            # an oversized tile gets a batch of its own rather than an error
+            weights=[min(w, self.edges_per_batch) for w in self.predict_dataset.edge_bounds],
             shuffle=False,
-            skip_too_big=False,
         )
-        # TODO: Add num_workers, this could be a bottleneck
         # TODO: Consider pinning memory: https://docs.pytorch.org/docs/stable/data.html#memory-pinning
         return DataLoader(
             self.predict_dataset,
             batch_sampler=sampler,
             shuffle=False,
+            num_workers=self.num_workers,
         )

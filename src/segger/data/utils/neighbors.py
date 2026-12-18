@@ -2,6 +2,7 @@ from numpy.typing import ArrayLike
 from scipy.spatial import KDTree
 from typing import Literal
 import geopandas as gpd
+import shapely
 import polars as pl
 import numpy as np
 import cupy as cp
@@ -9,10 +10,8 @@ import cugraph
 import torch
 import cuml
 import cudf
-import gc
 
-from ...io import TrainingTranscriptFields, TrainingBoundaryFields
-from ...geometry import points_in_polygons
+from ...io import TrainingBoundaryFields
 
 
 def phenograph_rapids(
@@ -86,8 +85,6 @@ def knn_to_edge_index(
             (torch.zeros(1, dtype=torch.long, device=device), deg.cumsum(0))
         )
         del valid, flat, col, row, deg
-        torch.cuda.empty_cache()
-        gc.collect()
 
     return edge_index, index_ptr
 
@@ -125,6 +122,7 @@ def kdtree_neighbors(
     max_dist: float,
     chunk_size: int = 2_000_000,
     query: np.ndarray | None = None,
+    workers: int = -1,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Wrapper for KDTree kNN and conversion to edge_index COO format.
     TODO: Add description.
@@ -146,7 +144,7 @@ def kdtree_neighbors(
             q[i:i+chunk_size],
             k=max_k,
             distance_upper_bound=max_dist,
-            workers=-1,
+            workers=workers,
         )
         indices = torch.from_numpy(indices.copy()) # copy release numpy arra
 
@@ -157,82 +155,60 @@ def kdtree_neighbors(
 
     del indices, edge_index # remove big tensors before concatenation
     del tree # 9GB for 600M transcripts
-    gc.collect()
 
     edge_indices = torch.cat(edge_indices, dim=1)
     return edge_indices, None
 
 
-def setup_transcripts_graph(
-    tx: pl.DataFrame,
-    max_k: int,
-    max_dist: float,
-) -> torch.Tensor:
-    """TODO: Add description.
-    """
-    tx_fields = TrainingTranscriptFields()
-    points = tx[[tx_fields.x, tx_fields.y]].to_numpy()
-    edge_index, _ = kdtree_neighbors(
-        points=points,
-        max_k=max_k,
-        max_dist=max_dist,
-    )
-    return edge_index
-
-
-def setup_segmentation_graph(
-    tx: pl.DataFrame,
-    segmentation_mask: pl.Expr | pl.Series,
-) -> torch.Tensor:
-    """TODO: Add description.
-    """
-    tx_fields = TrainingTranscriptFields()
-    return (
-        tx
-        .with_row_index("_tid")
-        .filter(segmentation_mask)
-        # Dropped-boundary cells leave cell_encoding null despite passing segmentation_mask.
-        .filter(pl.col(tx_fields.cell_encoding).is_not_null())
-        .select(["_tid", tx_fields.cell_encoding])
-        .to_torch()
-        .T
-    )
-
-
-def setup_prediction_graph(
-    tx: pl.DataFrame,
+def prediction_geometry(
     bd: gpd.GeoDataFrame,
-    max_k: int,
     buffer_ratio: float,
     mode: Literal['nucleus', 'cell', 'uniform'] = 'cell',
-) -> torch.Tensor:
-    """TODO: Add description.
+) -> gpd.GeoSeries:
+    """One geometry per boundary node (in `bd` order) to link transcripts to.
+
+    Buffered polygons, or centroids in 'uniform' mode.
     """
-    tx_fields = TrainingTranscriptFields()
     bd_fields = TrainingBoundaryFields()
+    boundary_type = (bd_fields.nucleus_value if mode == "nucleus"
+                     else bd_fields.cell_value)
+    polygons = bd[bd[bd_fields.boundary_type] == boundary_type].geometry
+    if mode == "uniform":
+        return polygons.centroid.reset_index(drop=True)
+    buffer_dists = np.sqrt(polygons.area / np.pi) * buffer_ratio
+    return polygons.buffer(buffer_dists).reset_index(drop=True)
+
+
+def tile_prediction_edges(
+    points: torch.Tensor,
+    geometry: gpd.GeoSeries,
+    max_k: int,
+    mode: Literal['nucleus', 'cell', 'uniform'] = 'cell',
+    mask: torch.Tensor | None = None,
+) -> torch.Tensor:
+    """tx->bd candidate edges (2, E) between (N, 2) `points` and `geometry`.
+
+    In the shape modes, only points in `mask` (all if None) get candidates.
+    """
+    if len(points) == 0 or len(geometry) == 0:
+        return torch.empty(2, 0, dtype=torch.long)
 
     # Uniform kNN graph
     if mode == "uniform":
-        points = tx[[tx_fields.x, tx_fields.y]].to_numpy()
-        query = bd.geometry.centroid.get_coordinates().values
         edge_index, _ = kdtree_neighbors(
-            points=points,
-            query=query,
+            points=points.numpy(),
+            query=geometry.get_coordinates().values,
             max_k=max_k,
+            workers=1,
         )
-        return edge_index
-    
-    # Shape-based graph
-    points = tx[[tx_fields.x, tx_fields.y]].to_torch()
-    boundary_type = (bd_fields.cell_value if mode == "cell"
-                     else bd_fields.nucleus_value)
-    polygons = bd[bd[bd_fields.boundary_type] == boundary_type].geometry
-    buffer_dists = np.sqrt(polygons.area / np.pi) * buffer_ratio
-    polygons = polygons.buffer(buffer_dists).reset_index(drop=True)
-    edge_index = points_in_polygons(
-        points=points,
-        polygons=polygons,
-        predicate='contains',
-    )
+        return edge_index.long()
 
-    return edge_index.to(torch.int).cpu()
+    # Shape-based graph, on the CPU: this runs in dataloader workers, which
+    # are forked and cannot use CUDA. 'within' = strictly inside, like the
+    # GPU 'contains' query; a tile has few polygons, so the tree is cheap.
+    idx = torch.arange(len(points)) if mask is None else mask.nonzero().squeeze(1)
+    pairs = torch.from_numpy(geometry.sindex.query(
+        shapely.points(points[idx].numpy()), predicate='within',
+    )).long()
+    pairs[0] = idx[pairs[0]]
+    return pairs

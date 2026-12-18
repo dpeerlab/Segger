@@ -21,6 +21,7 @@ class XeniumTranscriptFields:
         'BLANK_*',
         'DeprecatedCodeword_*',
         'UnassignedCodeword_*',
+        'Intergenic_Region_*',  # Atera genomic controls
     ]
 
 @dataclass

@@ -30,7 +30,7 @@ dependencies = [
     "numpy",
     "opencv-python",
     "pandas",
-    "polars",
+    "polars[rt64]",  # 64-bit row indices: >4.29B transcripts (e.g. Atera WTA)
     "pyarrow",
     "scanpy>=1.13",
     "scipy",

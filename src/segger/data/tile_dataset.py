@@ -1,414 +1,212 @@
-from torch_geometric.loader import DynamicBatchSampler
-from torch_geometric.data.storage import NodeStorage
-from torch_geometric.data import Data, HeteroData
+from torch_geometric.data import HeteroData
 from torch.utils.data import Dataset
-from tqdm import tqdm
+import geopandas as gpd
 import logging
-import shapely
 import torch
 
-
-from .csr import index_to_ptr, query_ptr
-from .partition import PartitionDataset
+from .utils.neighbors import kdtree_neighbors, tile_prediction_edges
+from .csr import query_ptr
+from .tile_store import TileStore
 from .tiling import Tiling
 
 logger = logging.getLogger(__name__)
 
 
-class TileFitDataset(PartitionDataset):
-    """
-    Partitions a PyG graph based on a geometric tiling of its nodes.
+def _tile_edges(
+    tx: dict[str, torch.Tensor],
+    bd_ids: torch.Tensor,
+    max_k: int,
+    max_dist: float,
+    workers: int,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """tx-tx kNN and tx->bd reference edges of one tile, in local indices.
 
-    This class extends `PartitionDataset` to create partitions by assigning
-    each node to a tile based on its spatial coordinates. It can also add a
-    mask for nodes within a certain margin of tile boundaries.
+    `tx` are the transcript columns of the tile; `bd_ids` the ascending store
+    ids of its boundaries. A transcript whose cell is not among them has no
+    reference edge.
+    """
+    pos = tx['pos']
+    if len(pos):
+        tx_edges, _ = kdtree_neighbors(
+            pos.numpy(), max_k, max_dist, workers=workers,
+        )
+    else:
+        tx_edges = torch.empty(2, 0, dtype=torch.long)
+
+    g = tx['bd_idx'].long()
+    if len(bd_ids):
+        slot = torch.searchsorted(bd_ids, g).clamp(max=len(bd_ids) - 1)
+        hit = (g >= 0) & (bd_ids[slot] == g)
+        belongs = torch.stack([hit.nonzero().squeeze(1), slot[hit]])
+    else:
+        belongs = torch.empty(2, 0, dtype=torch.long)
+    return tx_edges.long(), belongs
+
+
+def _tile_graph(
+    cols: dict[str, dict[str, torch.Tensor]],
+    edges: dict[tuple[str, str, str], torch.Tensor],
+) -> HeteroData:
+    """Assemble a tile's HeteroData; `bd_idx` holds global ids, so it stays out."""
+    tile = HeteroData()
+    for nt, c in cols.items():
+        for name, value in c.items():
+            if name != 'bd_idx':
+                tile[nt][name] = value
+        tile[nt].num_nodes = len(c['pos'])
+    for et, edge_index in edges.items():
+        tile[et].edge_index = edge_index
+    return tile
+
+
+class TileFitDataset(Dataset):
+    """Training tiles: item `i` is tile `i` of the store, with edges built from it.
+
+    Edges never cross tiles, and nodes within `margin` of a tile boundary get
+    `mask=False` (they pass messages, but carry no loss).
 
     Parameters
     ----------
-    data : Data or HeteroData
-        The input graph object containing node geometries.
+    store : TileStore
     tiling : Tiling
-        A tiling object with `label` and `mask` methods to partition nodes.
+        Only read for its tile bounds; not kept (it holds GPU objects).
     margin : float
-        The margin distance used to create the boolean mask.
-    geometry_key : str, optional
-        The attribute key for accessing node geometry data, by default
-        'pos'. Kept on the graph: the model reads it as 'batch.pos_dict'.
+        Distance from a tile boundary within which nodes are masked.
+    max_k, max_dist : int, float
+        kNN parameters of the tx-tx graph.
     """
     def __init__(
         self,
-        data: Data | HeteroData,
+        store: TileStore,
         tiling: Tiling,
         margin: float,
-        geometry_key: str = 'pos',
-        clone: bool = True,
+        max_k: int,
+        max_dist: float,
     ):
-        """Initializes and tiles the dataset"""
-        self.geometry_key = geometry_key
-        self._validate_data(data)
+        self.store = store
+        self.inner = torch.as_tensor(tiling._tile_bounds(margin), dtype=torch.float32)
+        self.max_k = max_k
+        self.max_dist = max_dist
 
-        # Create partition from tiling object and update data
-        self.tiling = tiling
-        self.margin = margin
-        partition = self._get_partition(data)
-        
-        # Partition graph by tiling
-        # Note: self.data and self.partition are set inside super.__init__()
-        super().__init__(data=data, partition=partition, clone=clone)
-        self.data = self._mask_data(self.data)
+        # Edges are unknown until built: bound them by k tx-tx edges per
+        # transcript plus its one reference edge, for batching.
+        self.edge_bounds = (store.sizes('tx') * (max_k + 1)).tolist()
 
-    def _validate_geometry(
-        self,
-        node_store: NodeStorage,
-        store_name: str,
-    ):
-        """Checks that 'node_store' has a valid geometry attribute."""
-        if self.geometry_key not in node_store.node_attrs():
-            raise AttributeError(
-                f"{store_name} is missing '{self.geometry_key}' attribute."
-            )
-        geometry = node_store[self.geometry_key]
-        if not isinstance(geometry, torch.Tensor):
-            raise TypeError(
-                f"The '{self.geometry_key}' attribute for {store_name} must be "
-                f"a torch.Tensor, but got {type(geometry).__name__}."
-            )
-        if geometry.dim() not in [2, 3] or geometry.shape[-1] != 2:
-            raise ValueError(
-                f"The '{self.geometry_key}' attribute for {store_name} must "
-                f"have shape (num_nodes, 2) or (num_nodes, num_vertices, 2), "
-                f"but got shape {list(geometry.shape)}."
-            )
+    def __len__(self) -> int:
+        return self.store.n_tiles
 
-    def _validate_data(self, data: Data | HeteroData):
-        """
-        Checks 'data' is a Pytorch Geometric data object, that all node types
-        have valid geometry attributes, and that 'mask' does not already exist
-        as an attribute.
-        """
-        if isinstance(data, Data):
-            store_name = "The 'data' object"
-            self._validate_geometry(data, store_name)
-            if 'mask' in data:
-                raise KeyError(
-                    f"{store_name} must not contain an attribute 'mask'."
-                )
-        elif isinstance(data, HeteroData):
-            if not data.node_types:
-                return
-            for node_type in data.node_types:
-                store_name = f"Node type '{node_type}' in the 'data' object"
-                self._validate_geometry(data[node_type], store_name)
-                if 'mask' in data[node_type]:
-                    raise KeyError(
-                        f"{store_name} must not contain an attribute 'mask'."
-                    )
-        else:
-            raise TypeError(
-                f"Input must be a PyG Data or HeteroData object, but got "
-                f"{type(data).__name__}."
-            )
+    def __getitem__(self, idx: int) -> HeteroData:
+        """Subgraph of tile `idx`."""
+        ids, cols = {}, {}
+        lo, hi = self.inner[idx, :2], self.inner[idx, 2:]
+        for nt in ('tx', 'bd'):
+            ids[nt], cols[nt] = self.store.read(nt, [idx])
+            pos = cols[nt]['pos']
+            cols[nt]['mask'] = ((pos > lo) & (pos < hi)).all(dim=1)
 
-    def _get_partition(self, data: Data | HeteroData) -> torch.Tensor:
-        """
-        Generates partition labels for all nodes using the tiling object.
-        """
-        n_tiles = len(self.tiling.tiles)
-        if isinstance(data, HeteroData):
-            partition = dict()
-            for node_type in data.node_types:
-                geom = data[node_type][self.geometry_key]
-                logger.debug(
-                    f"TileFit label '{node_type}': {len(geom)} geoms vs {n_tiles} tiles → quadtree"
-                )
-                partition[node_type] = self.tiling.label(geom)
-            return partition
-        else:  # isinstance(data, Data)
-            geom = data[self.geometry_key]
-            logger.debug(f"TileFit label: {len(geom)} geoms vs {n_tiles} tiles → quadtree")
-            return self.tiling.label(geom)
-
-    def _mask_data(self, data: Data | HeteroData) -> Data | HeteroData:
-        """
-        Adds a boolean 'mask' attribute to each node indicating whether it is
-        within a specified margin of a tile's boundary.
-        """
-        n_tiles = len(self.tiling.tiles)
-        if isinstance(data, HeteroData):
-            for node_type in data.node_types:
-                geom = data[node_type][self.geometry_key]
-                logger.debug(
-                    f"TileFit mask '{node_type}': {len(geom)} geoms vs {n_tiles} tiles "
-                    f"(margin={self.margin}) → quadtree"
-                )
-                data[node_type]['mask'] = self.tiling.mask(geom, self.margin)
-        else:  # isinstance(data, Data)
-            geom = data[self.geometry_key]
-            logger.debug(
-                f"TileFit mask: {len(geom)} geoms vs {n_tiles} tiles "
-                f"(margin={self.margin}) → quadtree"
-            )
-            data['mask'] = self.tiling.mask(geom, self.margin)
-        return data
+        # single-threaded kNN: dataloader workers already run in parallel
+        tx_edges, belongs = _tile_edges(
+            cols['tx'], ids['bd'], self.max_k, self.max_dist, workers=1,
+        )
+        return _tile_graph(cols, {
+            ('tx', 'neighbors', 'tx'): tx_edges,
+            ('tx', 'belongs', 'bd'): belongs,
+        })
 
 
 class TilePredictDataset(Dataset):
-    """A dataset for iterating over spatial tiles with overlapping margins.
-    
-    This dataset provides subgraphs of a larger graph based on spatial
-    tiling. Each item corresponds to a tile, returning the subgraph of
-    nodes that fall within the tile boundaries plus a specified margin.
+    """Prediction tiles: item `i` is tile `i` plus a margin, with edges built from it.
 
-    Store only tiliing without margins. Instead, add margins from tile
-    and its neighbours -> reduces memory load, avoids integer overflows
-    and avoids rebuilding this.
-    
+    Nodes come from the tile and its neighboring tiles, cut to the tile grown
+    by `margin`. `predict_mask` marks the nodes of the tile itself.
+
     Parameters
     ----------
-    data : Data | HeteroData
-        The full graph dataset containing node positions and edges.
+    store : TileStore
     tiling : Tiling
-        A Tiling object that defines the spatial partitioning.
-    margin : float, optional
-        The distance to extend tile boundaries for including overlapping
-        nodes. Positive values expand tiles outward, negative values
-        shrink them inward. Defaults to 0.0.
+        Only read for tile bounds and neighbors; not kept.
+    margin : float
+        Distance the tile boundaries are grown by.
+    geometry : gpd.GeoSeries
+        Geometry per 'bd' node, in store order, to link transcripts to.
+    max_k, max_dist : int, float
+        kNN parameters of the tx-tx graph.
+    prediction_max_k : int
+        kNN parameter of the tx->bd graph ('uniform' mode).
+    mode : str
+        Prediction graph mode.
     """
     def __init__(
         self,
-        data: Data | HeteroData,
+        store: TileStore,
         tiling: Tiling,
-        margin: float = 0.0,
+        margin: float,
+        geometry: gpd.GeoSeries,
+        max_k: int,
+        max_dist: float,
+        prediction_max_k: int,
+        mode: str,
     ):
-        """Initializes and partitions the dataset."""
-        self.data = data
-        self.tiling = tiling
-        self.margin = float(margin)
-        self._is_hetero = isinstance(self.data, HeteroData)
+        self.store = store
+        self.geometry = geometry
+        self.max_k = max_k
+        self.max_dist = max_dist
+        self.prediction_max_k = prediction_max_k
+        self.mode = mode
 
-        # Validate presence of positions.
-        if self._is_hetero:
-            missing = []
-            for node_type in self.data.node_types:
-                if 'pos' not in self.data[node_type].node_attrs():
-                    missing.append(node_type)
-            if missing:
-                raise ValueError(
-                    f"Missing 'pos' attribute for node type: "
-                    f"{', '.join(missing)}"
-                )
-        elif 'pos' not in self.data.node_attrs():
-            raise ValueError("Graph must contain 'pos' attribute.")
-
-        # Precompute CSRs for fast per-tile subsetting (one-time cost).
-        if self._is_hetero:
-            logger.debug("Building tile/edge pointers for fast subsetting...")
-            self._tile_ptr = self._build_tile_ptr()
-            # Tile sizes on the host: reading them off the CSR would sync
-            # once per item.
-            self._tile_sizes = {
-                nt: (ptr[1:] - ptr[:-1]).cpu()
-                for nt, (ptr, _) in self._tile_ptr.items()
-            }
-            # Store neighboring tiles
-            self._neighbor_ptr = self._build_neighbor_ptr()
-            self._margin_bounds = self._build_margin_bounds()
-            self._edges_ptr = self._build_edge_ptr()
-
-    @property
-    def _device(self) -> torch.device:
-        """Device the graph lives on."""
-        node_type = self.data.node_types[0]
-        return self.data[node_type]['pos'].device
-
-    def _build_tile_ptr(self) -> dict:
-        """CSR {node_type: (ptr[tile_id], node_id)} over the unmargined tiles.
-
-        Tiles partition the plane, so each node appears once. Labels come
-        from the tiling itself, the same cuspa query the training path uses.
-        """
-        n_tiles = len(self.tiling.tiles)
-        out = {}
-        for nt in self.data.node_types:
-            pos = self.data[nt]['pos']
-            logger.debug(
-                f"TilePredict CSR '{nt}': {pos.shape[0]} nodes vs "
-                f"{n_tiles} tiles"
-            )
-            out[nt] = index_to_ptr(self.tiling.label(pos), n_buckets=n_tiles)
-        return out
-
-    def _build_neighbor_ptr(self) -> tuple[torch.Tensor, torch.Tensor]:
-        """CSR (ptr[tile_id], tile_id) of tiles reachable within the margin."""
-        ptr, values = self.tiling.neighbors(self.margin)
-        return ptr.to(self._device), values.to(self._device)
-
-    def _build_margin_bounds(self) -> torch.Tensor:
-        """Tile bounds grown by the margin, as a (K, 4) tensor."""
-        m = self.margin
-        bounds = self.tiling.bounds + [-m, -m, m, m]
-        return torch.as_tensor(
-            bounds, dtype=torch.float32, device=self._device
+        # Neighboring tiles, and each tile grown by the margin
+        self.neighbors = tiling.neighbors(margin)
+        self.outer = torch.as_tensor(
+            tiling.bounds + [-margin, -margin, margin, margin],
+            dtype=torch.float32,
         )
 
-    def _build_edge_ptr(self) -> dict:
-        """Builds CSR-like structure of {edge_type: (ptr[src-node], dst-node)} for edges in each tile.
-
-        Assumes `edge_index` is sorted by src; values are the identity range
-        so `query_ptr` returns original-column positions in `edge_index`.
-        """
-        out = {}
-        for et in self.data.edge_types:
-            ei = self.data[et].edge_index
-            assert (ei[0][1:] >= ei[0][:-1]).all(), f"edge_index[0] for {et} not sorted by src"
-            n_src = self.data[et[0]]["pos"].shape[0]
-            out[et] = index_to_ptr(ei[0], is_sorted=True, n_buckets=n_src)
-        return out
+        # Edge bound per tile for batching, from exact transcript counts: k
+        # tx-tx edges, one reference edge and ~one candidate edge per
+        # transcript. The margin adds a little; the batch limit is soft.
+        self.edge_bounds = (store.sizes('tx') * (max_k + 2)).tolist()
 
     def __len__(self) -> int:
         """Number of tiles in the dataset."""
-        return len(self.tiling.tiles)
+        return self.store.n_tiles
 
-    def __getitem__(self, idx: int) -> Data | HeteroData:
-        """Get the graph tile associated at location `index`. 
-        
-        Initializes an empty Data or HeteroData object and populates with node
-        and edge attributes associated with the indexed graph partition. Other
-        non-node/edge attributes are populated without subsetting.
-        """
+    def __getitem__(self, idx: int) -> HeteroData:
+        """Subgraph of tile `idx` and its margin."""
         if idx < 0 or idx >= len(self):
             raise IndexError(
                 f"Requested {idx}, but tiling only contains {len(self)} tiles."
             )
-        return self._subset_new(idx)
+        tiles = query_ptr(self.neighbors, idx).sort().values.tolist()
+        lo, hi = self.outer[idx, :2], self.outer[idx, 2:]
 
-    def _nodes_in_margin(
-        self,
-        node_type: str,
-        idx: int,
-    ) -> tuple[torch.Tensor, torch.Tensor]:
-        """Graph stores nodes within tiles, but not in the extended prediction margin.
-        
-        - Get transcripts from the node + its neighbors within the margin.
-        - Subset nodes within prediction margin
+        ids, cols = {}, {}
+        for nt in ('tx', 'bd'):
+            ids[nt], cols[nt] = self.store.read(nt, tiles)
+            pos = cols[nt]['pos']
 
-        Note: This could also be a simple cuspa spatial join, but the overhead is much larger than 
-        using this pre-computed CSR structure.
-        """
+            # the tile's own nodes lie in the margin by definition, so only
+            # the neighbors' nodes need the box test
+            start, end = self.store.span(nt, idx)
+            own = (ids[nt] >= start) & (ids[nt] < end)
+            keep = own | ((pos >= lo) & (pos < hi)).all(dim=1)
+            ids[nt] = ids[nt][keep]
+            cols[nt] = {k: v[keep] for k, v in cols[nt].items()}
+            cols[nt]['predict_mask'] = own[keep]
 
-        # query the tile and its neighbors, own nodes first
-        tiles = query_ptr(self._neighbor_ptr, idx)
-        candidates = query_ptr(self._tile_ptr[node_type], tiles)
-        n_in_tile = int(self._tile_sizes[node_type][idx])
-
-        # the tile's own nodes lie in the margin by definition, so only the
-        # neighbors' nodes need the box test
-        pos = self.data[node_type]['pos'][candidates[n_in_tile:]]
-        min_x, min_y, max_x, max_y = self._margin_bounds[idx]
-        keep = (
-            (pos[:, 0] >= min_x) & (pos[:, 0] < max_x) &
-            (pos[:, 1] >= min_y) & (pos[:, 1] < max_y)
+        tx_edges, belongs = _tile_edges(
+            cols['tx'], ids['bd'], self.max_k, self.max_dist, workers=1,
         )
-
-        nodes = torch.cat([candidates[:n_in_tile], candidates[n_in_tile:][keep]])
-        in_tile = torch.arange(nodes.numel(), device=nodes.device) < n_in_tile
-        return nodes, in_tile
-
-    def _subset_new(self, idx: int) -> Data | HeteroData:
-        """Subset the Heterograph to nodes and edges within tile `idx`.
-
-        Uses CSRs precomputed in `__init__` (`_tile_ptr`, `_neighbor_ptr`,
-        `_edges_ptr`).
-        """
-        subset = HeteroData()
-        margin_nodes = {}
-        sorted_nodes = {}
-
-        # create nodes
-        for node_type in self.data.node_types:
-
-            # get list of nodes in tile, and which of them it owns
-            nodes_subset_idx, predict_mask = self._nodes_in_margin(node_type, idx)
-            margin_nodes[node_type] = nodes_subset_idx
-
-            # store sorted nodes (+ max sentinel), and order
-            order = torch.argsort(nodes_subset_idx)
-            max_dtype = torch.tensor(
-                [torch.iinfo(nodes_subset_idx.dtype).max],
-                dtype=nodes_subset_idx.dtype,
-                device=nodes_subset_idx.device,
-            )
-            sorted_nodes[node_type] = torch.cat([nodes_subset_idx[order], max_dtype]), order
-
-            # populate metadata for these nodes
-            for key, value in self.data[node_type].items():
-                if key == 'num_nodes':
-                    subset[node_type].num_nodes = len(nodes_subset_idx)
-                elif self.data[node_type].is_node_attr(key):
-                    subset[node_type][key] = value[nodes_subset_idx]
-                else:
-                    subset[node_type][key] = value
-
-            subset[node_type]['predict_mask'] = predict_mask
-
-
-        # create edges
-        for edge_type in self.data.edge_types:
-
-            # get src (source) and dst (destination) nodes that fall within the tile
-            src, _, dst = edge_type
-            src_sorted, src_order = sorted_nodes[src]
-            dst_sorted, dst_order = sorted_nodes[dst]
-
-            # get edges where src node is in tile
-            edge_src_subset_idx = query_ptr(self._edges_ptr[edge_type], margin_nodes[src])
-            candidate_edges = self.data[edge_type].edge_index[:, edge_src_subset_idx]
-
-            # find which candidate edge have a dst node in the tile
-            # -> use that dst is sorted. searchsort finds the first position where it would be inserted, which
-            #    is much faster than "torch.isin" for sorted arrays.
-            slot = torch.searchsorted(dst_sorted, candidate_edges[1])
-            edge_dst_subset_idx = dst_sorted[slot] == candidate_edges[1]
-
-            # store mask
-            kept_orig = edge_src_subset_idx[edge_dst_subset_idx]
-            edge_index_new = candidate_edges[:, edge_dst_subset_idx]
-
-            # map to new indices. "slot" is already using the subset indices, src needs to be looked up.
-            edge_index_mapped = torch.stack([
-                src_order[torch.searchsorted(src_sorted, edge_index_new[0])],
-                dst_order[slot[edge_dst_subset_idx]],
-            ], dim=0)
-
-            # populate heterodata
-            for key, value in self.data[edge_type].items():
-                if key == 'edge_index':
-                    subset[edge_type].edge_index = edge_index_mapped
-                elif self.data[edge_type].is_edge_attr(key):
-                    subset[edge_type][key] = value[kept_orig]
-                else:
-                    subset[edge_type][key] = value
-        
-        return subset
-
-class DynamicBatchSamplerPatch(DynamicBatchSampler):
-    """Prediction batch sampler with an estimated tqdm progress bar."""
-
-    def __len__(self):
-        return len(self.dataset)
-
-    def __iter__(self):
-        # estimate batch count (multiple tiles are batched per iteration)
-        n = len(self.dataset)
-        ids = range(0, n, max(1, n // 50))
-        est = max(1, round(n * sum(self.dataset[i].num_edges for i in ids) / len(ids) / self.max_num))
-        bar = tqdm(total=est, desc="Predicting")
-        for batch in super().__iter__():
-            yield batch
-            bar.update()
-            # hold the bar below 100% until the sampler is actually done.
-            if bar.n >= 0.95 * bar.total:
-                bar.total = int(bar.n / 0.95) + 1
-        bar.total = bar.n
-        bar.close()
-
+        # only the tile's own transcripts are predicted; margin ones just
+        # pass messages, so they need no candidates
+        candidates = tile_prediction_edges(
+            cols['tx']['pos'],
+            self.geometry.iloc[ids['bd'].numpy()].reset_index(drop=True),
+            self.prediction_max_k,
+            self.mode,
+            mask=cols['tx']['predict_mask'],
+        )
+        return _tile_graph(cols, {
+            ('tx', 'neighbors', 'tx'): tx_edges,
+            ('tx', 'belongs', 'bd'): belongs,
+            ('tx', 'neighbors', 'bd'): candidates,
+        })

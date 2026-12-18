@@ -10,7 +10,7 @@ warnings.filterwarnings("ignore", message=".*torch.jit.script.*is deprecated", c
 warnings.filterwarnings("ignore", message=".*isinstance\\(treespec, LeafSpec\\).*is deprecated")
 
 # ignore batch sampler warning. it returns every tile
-warnings.filterwarnings("ignore", message=".*custom batch sampler `DynamicBatchSamplerPatch` for prediction.*")
+warnings.filterwarnings("ignore", message=".*custom batch sampler `PartitionSampler` for prediction.*")
 
 # the lazily built model has uninitialized parameters, so lightning's parameter count is approximate
 warnings.filterwarnings("ignore", message=".*total number of parameters detected may be inaccurate.*`UninitializedParameter`.*")

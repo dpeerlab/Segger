@@ -16,21 +16,26 @@ from segger.geometry.morphology import get_polygon_props
 # stays importable without a GPU (e.g. for segger export on a CPU-only machine).
 
 def anndata_from_transcripts(
-    tx: pl.DataFrame,
+    tx: pl.DataFrame | pl.LazyFrame,
     feature_column: str,
     cell_id_column: str,
     score_column: str | None = None,
     coordinate_columns: list[str] | None = None,
 ):
-    """TODO: Add description.
+    """Cell x gene counts from transcripts.
+
+    `tx` may be lazy: every aggregate is then collected with the streaming
+    engine, so the transcripts are never loaded at once.
     """
+    done = ((lambda q: q.collect(engine="streaming"))
+            if isinstance(tx, pl.LazyFrame) else (lambda q: q))
     # Remove non-nuclear transcript
     tx = tx.filter(pl.col(cell_id_column).is_not_null())
     # Get sparse counts from transcripts
-    feature_idx = tx.select(
-        feature_column).unique().with_row_index()
-    segment_idx = tx.select(
-        cell_id_column).unique().with_row_index()
+    feature_idx = done(tx.select(
+        feature_column).unique().with_row_index())
+    segment_idx = done(tx.select(
+        cell_id_column).unique().with_row_index())
     groupby = (
         tx
         .with_columns(
@@ -55,7 +60,7 @@ def anndata_from_transcripts(
         .group_by(['_sid', '_fid'])
     )
     # Get correlation matrix
-    ijv = groupby.len().to_numpy().T
+    ijv = done(groupby.len()).to_numpy().T
     X = sp.coo_matrix((ijv[2], ijv[:2])).tocsr()
     
     # To AnnData
@@ -80,13 +85,13 @@ def anndata_from_transcripts(
     )
     # Optionally: Add transcript scores
     if score_column is not None:
-        ijv = groupby.agg(pl.col(score_column).mean()).to_numpy().T
+        ijv = done(groupby.agg(pl.col(score_column).mean())).to_numpy().T
         adata.layers[f'{score_column}_scores'] = sp.coo_matrix(
             (ijv[2], ijv[:2].astype(int))).tocsr()
 
     # Optionally: Add coordinates
     if coordinate_columns is not None:
-        centroids = (
+        centroids = done(
             tx
             .group_by(cell_id_column)
             .agg([pl.col(c).mean().alias(c) for c in coordinate_columns])
@@ -128,6 +133,31 @@ def get_cluster_cosine_similarity(
     return means @ means.T
 
 
+def gene_correlation(counts: sp.csr_matrix, chunk: int = 20_000) -> np.ndarray:
+    """`np.corrcoef(counts.todense().T)` without the dense cells x genes matrix.
+
+    Accumulates the gene x gene Gram matrix and column sums over chunks of
+    cells on the GPU (float64), so memory is one dense chunk plus genes**2.
+    """
+    import cupy as cp
+    n, g = counts.shape
+    gram = cp.zeros((g, g), dtype=cp.float64)
+    sums = cp.zeros(g, dtype=cp.float64)
+    for start in range(0, n, chunk):
+        dense = cp.asarray(counts[start:start + chunk].toarray(), dtype=cp.float64)
+        gram += dense.T @ dense
+        sums += dense.sum(axis=0)
+        del dense
+    mean = sums / n
+    cov = (gram - n * cp.outer(mean, mean)) / (n - 1)
+    del gram
+    std = cp.sqrt(cp.clip(cp.diag(cov), 0, None))
+    std[std <= 1e-12 * std.max()] = cp.nan  # constant genes: NaN like np.corrcoef, not rounding noise
+    with np.errstate(divide='ignore', invalid='ignore'):
+        corr = cov / cp.outer(std, std)
+    return cp.clip(corr, -1, 1).get()  # NaN (constant genes) passes through, as in np.corrcoef
+
+
 def setup_anndata(
     transcripts: pl.DataFrame,
     boundaries: gpd.GeoDataFrame,
@@ -142,8 +172,13 @@ def setup_anndata(
     compute_morphology: bool = False,
     gene_corr_reference: sc.AnnData | None = None,
     gene_missing_strategy: str = "error",
+    low_memory: bool = False,
 ):
-    """TODO: Add description."""
+    """TODO: Add description.
+
+    `low_memory`: `transcripts` may be lazy (streamed), and the gene
+    correlation is computed in chunks instead of on dense counts.
+    """
     import cupyx
     import cuml
     from .neighbors import phenograph_rapids
@@ -248,7 +283,8 @@ def setup_anndata(
         counts = ad[ad.obs['filtered']].layers['norm']
     
     #create gene gene correlation matrix, and run pca on that to create the gene embeddings 
-    C = np.corrcoef(np.asarray(counts.todense()).T)
+    C = (gene_correlation(counts) if low_memory
+         else np.corrcoef(np.asarray(counts.todense()).T))
     C = np.nan_to_num(C, 0, posinf=True, neginf=True)
     model = sklearn.decomposition.PCA(n_components=cells_embedding_size)
     ad.varm['X_corr'] = model.fit_transform(C)

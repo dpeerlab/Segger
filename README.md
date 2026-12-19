@@ -63,18 +63,18 @@ See [CONTRIBUTING.md](CONTRIBUTING.md).
 
 ## Preprint
 
-[Heidari, E., Moorman, A., et al. Segger: Fast and accurate cell segmentation of imaging-based spatial transcriptomics data. *bioRxiv* (2025).](https://www.biorxiv.org/content/10.1101/2025.03.14.643160v3.full.pdf)
+[Heidari, E., Moorman, A., et al. Segger: Fast and accurate cell segmentation of imaging-based spatial transcriptomics data. *bioRxiv* (2026).](https://www.biorxiv.org/content/10.1101/2025.03.14.643160v3.full.pdf)
 
 ## Citation
 
 If you use segger in your research, please cite:
 
 ```bibtex
-@article{heidari2025segger,
+@article{heidari2026segger,
   title={Segger: Fast and accurate cell segmentation of imaging-based spatial transcriptomics data},
   author={Heidari, Elyas and Moorman, Andrew and others},
   journal={bioRxiv},
-  year={2025},
-  doi={10.1101/2025.03.14.643160}
+  year={2026},
+  doi={10.1101/2025.03.14.643160v3}
 }
 ```

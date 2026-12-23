@@ -1,11 +1,7 @@
-from typing import List, Literal, Iterator, Optional
-from torch_geometric.loader import DataLoader
+from typing import List, Iterator, Optional
 import random
 import torch
 import math
-
-
-from .dataset import PartitionDataset
 
 
 def best_fit_decreasing(
@@ -81,107 +77,6 @@ def best_fit_decreasing(
         else:
             bins.append([item_idx])
             bin_capacities.append(bin_capacity - item_val)
-
-    return bins
-
-
-def harmonic_k(
-    items: List[float],
-    bin_capacity: float,
-    k: int = 6,
-    skip_too_big: bool = False,
-) -> List[List[int]]:
-    """Implements the Harmonic-k online bin packing algorithm.
-
-    Classifies each incoming item into a harmonic interval based on its size 
-    and packs it with other items from the same interval. It processes items 
-    in the order they arrive.
-
-    The `k` parameter defines `k-1` intervals for items > 1/k, while 
-    items <= 1/k are treated as "small" and packed together.
-
-    Parameters
-    ----------
-    items : list of float
-        A list of the sizes of items to be packed.
-    bin_capacity : float
-        The capacity of each bin.
-    k : int, optional
-        The integer defining the harmonic intervals. Must be >= 2.
-        Defaults to 6.
-    skip_too_big : bool, optional
-        If True, items larger than `bin_capacity` or <= 0 are ignored instead 
-        of raising an error. Defaults to False.
-
-    Returns
-    -------
-    list of list of int
-        A list of bins, where each bin is a list of the original indices of the 
-        items it contains.
-
-    Raises
-    ------
-    ValueError
-        If an invalid item size is found and `skip_too_big` is False, or if `k` 
-        is less than 2.
-
-    """
-    if k < 2:
-        raise ValueError("Parameter k must be an integer >= 2.")
-
-    if skip_too_big:
-        indexed_items = [
-            (val, i) for i, val in enumerate(items)
-            if 0 < val <= bin_capacity
-        ]
-    else:
-        if not all(0 < item <= bin_capacity for item in items):
-            raise ValueError(
-                "All items must be > 0 and <= bin_capacity."
-            )
-        indexed_items = list(enumerate(items))
-        indexed_items = [(val, i) for i, val in indexed_items]
-
-    # Finalized bins
-    bins: List[List[int]] = []
-    open_bins: dict[int, List[int]] = {}
-
-    # Small items (<= 1/k) are packed separately
-    small_item_bins: List[List[int]] = []
-    small_item_capacities: List[float] = []
-
-    for item_val, item_idx in indexed_items:
-        scaled_val = item_val / bin_capacity
-        if scaled_val > 1 / k:
-            # Item belongs to a harmonic interval j
-            j = math.floor(1 / scaled_val)
-            if j not in open_bins:
-                open_bins[j] = []
-            open_bins[j].append(item_idx)
-            # If a bin is full (contains j items of type j), finalize it
-            if len(open_bins[j]) == j:
-                bins.append(open_bins[j])
-                open_bins[j] = []
-        else:
-            # Pack small items using First-Fit
-            placed = False
-            for i, capacity in enumerate(small_item_capacities):
-                if item_val <= capacity:
-                    small_item_bins[i].append(item_idx)
-                    small_item_capacities[i] -= item_val
-                    placed = True
-                    break
-            if not placed:
-                small_item_bins.append([item_idx])
-                small_item_capacities.append(bin_capacity - item_val)
-
-    # Add any partially-filled harmonic bins to the final list
-    for j in open_bins:
-        if open_bins[j]:
-            bins.append(open_bins[j])
-
-    # Add the bins containing small items
-    bins.extend(small_item_bins)
 
     return bins
 
@@ -299,50 +194,37 @@ class PartitionSampler(torch.utils.data.Sampler):
     packing algorithms. Batches are pre-computed to ensure the sampler's length 
     is always accurate.
 
-    If `shuffle` is True, it uses an online algorithm (Harmonic-k) and
+    If `shuffle` is True, it uses bucketed first-fit-decreasing and
     regenerates the batches with a new shuffle after iterating through once
     (e.g., at the beginning of a new epoch). If `shuffle` is False, it uses an 
     offline algorithm (BFD) and computes the batches only once.
     """
     def __init__(
         self,
-        dataset: PartitionDataset,
+        weights: list[int],
         max_num: int,
-        mode: Literal["node", "edge"] = "edge",
         subset: list[int] | None = None,
         shuffle: bool = False,
         skip_too_big: bool = False,
-        weights: list[int] | None = None,
     ):
-        """Initializes the DynamicPartitionBatchSampler.
-
+        """
         Parameters
         ----------
-        dataset : PartitionDataset
-            The dataset containing the partitions to be batched.
+        weights : list of int
+            Per-partition sizes (e.g. edge counts) to pack.
         max_num : int
-            The maximum number of nodes or edges allowed per batch.
-        mode : {"node", "edge"}, optional
-            Determines whether to use partition node counts or edge counts as 
-            the weights for packing. Defaults to "edge".
+            The maximum total weight allowed per batch.
         subset : list of int, optional
-            A list of partition indices to sample from. If None, the entire
-            dataset is used. Defaults to None.
+            Partition indices to sample from. If None, all are used.
         shuffle : bool, optional
-            If True, the partitions are shuffled at the start of each epoch,
-            and an online packing algorithm is used to create different
-            batches. If False, an offline algorithm is used to create a
-            fixed, deterministic set of batches. Defaults to False.
+            If True, partitions are reshuffled and repacked each epoch.
+            If False, a fixed, deterministic set of batches is used.
         skip_too_big : bool, optional
-            If True, partitions larger than `max_num` are ignored. If False, 
-            the packing algorithm will raise a ValueError. Defaults to False.
-        weights : list of int, optional
-            Per-partition weights, replacing the dataset's node/edge sizes
-            (for datasets that build partitions on the fly). Defaults to None.
+            If True, partitions larger than `max_num` are ignored. If False,
+            the packing algorithm will raise a ValueError.
         """
-        self.dataset = dataset
+        self.weights = list(weights)
         self.max_num = max_num
-        self.mode = mode
         self.subset = subset
         self.shuffle = shuffle
         self.skip_too_big = skip_too_big
@@ -350,17 +232,6 @@ class PartitionSampler(torch.utils.data.Sampler):
             first_fit_decreasing_bucketed if self.shuffle else
             best_fit_decreasing
         )
-
-        # Get partition sizes in numbers of nodes or edges
-        if weights is None:
-            if mode == "edge":
-                weights = self.dataset.partition.edge_sizes
-            else:
-                weights = self.dataset.partition.node_sizes
-            if self.dataset._is_hetero:
-                weights = torch.stack(list(weights.values())).sum(dim=0)
-            weights = weights.tolist()
-        self.weights = list(weights)
 
         # Start as stale in case something goes wrong in batch generation
         self.batches: List[List[int]] = []

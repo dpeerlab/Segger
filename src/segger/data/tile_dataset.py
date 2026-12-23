@@ -191,9 +191,21 @@ class TilePredictDataset(Dataset):
         self.halo = self.outer + torch.tensor([-max_dist, -max_dist, max_dist, max_dist])
 
         # Edge bound per tile for batching, from exact transcript counts: k
-        # tx-tx edges, one reference edge and ~one candidate edge per
-        # transcript. The margin adds a little; the batch limit is soft.
-        self.edge_bounds = (store.sizes('tx') * (max_k + 2)).tolist()
+        # tx-tx edges and one reference edge per transcript, plus ~one
+        # candidate edge per transcript of the tile itself (not its margin)
+        own = store.sizes('tx')
+        margin_tx = torch.tensor([self._count_margin_tx(i) for i in range(store.n_tiles)])
+        self.edge_bounds = (own * (max_k + 2) + margin_tx * (max_k + 1)).tolist()
+
+    def _count_margin_tx(self, idx: int) -> int:
+        """Transcripts of the neighboring tiles inside tile `idx`'s margin."""
+        others = [t for t in query_ptr(self.neighbors, idx).sort().values.tolist() if t != idx]
+        if not others:
+            return 0
+        _, cols = self.store.read('tx', others, columns=['pos'])
+        pos = cols['pos']
+        lo, hi = self.outer[idx, :2], self.outer[idx, 2:]
+        return int(((pos >= lo) & (pos < hi)).all(dim=1).sum())
 
     def __len__(self) -> int:
         """Number of tiles in the dataset."""

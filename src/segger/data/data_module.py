@@ -466,10 +466,8 @@ class ISTDataModule(LightningDataModule):
         """TODO: Description
         """
         sampler = PartitionSampler(
-            self.fit_dataset,
+            self.fit_dataset.edge_bounds,
             max_num=self.edges_per_batch,
-            mode="edge",
-            weights=self.fit_dataset.edge_bounds,
             subset=self.train_indices.clone(),
             shuffle=True,
         )
@@ -483,10 +481,8 @@ class ISTDataModule(LightningDataModule):
         """TODO: Description
         """
         sampler = PartitionSampler(
-            self.fit_dataset,
+            self.fit_dataset.edge_bounds,
             max_num=self.edges_per_batch,
-            mode="edge",
-            weights=self.fit_dataset.edge_bounds,
             subset=self.val_indices.clone(),
             shuffle=False,
         )
@@ -500,11 +496,9 @@ class ISTDataModule(LightningDataModule):
         """TODO: Description
         """
         sampler = PartitionSampler(
-            self.predict_dataset,
-            max_num=self.edges_per_batch,
-            mode="edge",
             # an oversized tile gets a batch of its own rather than an error
-            weights=[min(w, self.edges_per_batch) for w in self.predict_dataset.edge_bounds],
+            [min(w, self.edges_per_batch) for w in self.predict_dataset.edge_bounds],
+            max_num=self.edges_per_batch,
             shuffle=False,
         )
         # TODO: Consider pinning memory: https://docs.pytorch.org/docs/stable/data.html#memory-pinning

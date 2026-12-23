@@ -56,11 +56,13 @@ class TileStore:
         self,
         nt: str,
         tiles: list[int],
+        columns: list[str] | None = None,
     ) -> tuple[torch.Tensor, dict[str, torch.Tensor]]:
-        """Row ids and columns of the nodes in `tiles`.
+        """Row ids and columns (all if None) of the nodes in `tiles`.
 
         `tiles` ascend, so the ids ascend too: a node's position in `ids` is
         its local index, and `searchsorted` maps global to local ids.
         """
         ids = torch.cat([torch.arange(*self.span(nt, t)) for t in tiles])
-        return ids, {k: v[ids] for k, v in self.nodes[nt].items()}
+        cols = self.nodes[nt] if columns is None else {k: self.nodes[nt][k] for k in columns}
+        return ids, {k: v[ids] for k, v in cols.items()}

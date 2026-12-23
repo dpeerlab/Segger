@@ -149,7 +149,7 @@ def kdtree_neighbors(
         indices = torch.from_numpy(indices.copy()) # copy release numpy arra
 
         # get edges
-        edge_index, _ = knn_to_edge_index(indices, padding_value=N) # [0] is row-idx of source, [1] is col-idx of destination
+        edge_index, _ = knn_to_edge_index(indices, padding_value=len(points)) # [0] is row-idx of source, [1] is col-idx of destination
         edge_index[0] += i # shift row-idx by chunk offset
         edge_indices.append(edge_index)
 

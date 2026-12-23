@@ -12,24 +12,37 @@ from .tiling import Tiling
 logger = logging.getLogger(__name__)
 
 
+def _in_box(pos: torch.Tensor, lo: torch.Tensor, hi: torch.Tensor) -> torch.Tensor:
+    """Points inside the closed box [lo, hi]."""
+    return ((pos >= lo) & (pos <= hi)).all(dim=1)
+
+
 def _tile_edges(
     tx: dict[str, torch.Tensor],
+    halo_pos: torch.Tensor,
     bd_ids: torch.Tensor,
     max_k: int,
     max_dist: float,
     workers: int,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    """tx-tx kNN and tx->bd reference edges of one tile, in local indices.
+    """tx-tx kNN and tx->bd reference edges of one region, in local indices.
 
-    `tx` are the transcript columns of the tile; `bd_ids` the ascending store
-    ids of its boundaries. A transcript whose cell is not among them has no
-    reference edge.
+    `tx` are the transcript columns of the region; `halo_pos` the positions of
+    the other transcripts within `max_dist` of it. No neighbor lies farther
+    than `max_dist`, so with the halo in the tree each region transcript gets
+    its neighbors from the whole dataset; edges into the halo are then
+    dropped. This is the full-dataset kNN graph cut to the region.
+
+    `bd_ids` are the ascending store ids of the region's boundaries. A
+    transcript whose cell is not among them has no reference edge.
     """
     pos = tx['pos']
     if len(pos):
         tx_edges, _ = kdtree_neighbors(
-            pos.numpy(), max_k, max_dist, workers=workers,
+            torch.cat([pos, halo_pos]).numpy(), max_k, max_dist,
+            query=pos.numpy(), workers=workers,
         )
+        tx_edges = tx_edges[:, tx_edges[1] < len(pos)]
     else:
         tx_edges = torch.empty(2, 0, dtype=torch.long)
 
@@ -88,6 +101,13 @@ class TileFitDataset(Dataset):
         self.max_k = max_k
         self.max_dist = max_dist
 
+        # kNN halo: tiles within `max_dist`, and each tile grown by it
+        self.halo_neighbors = tiling.neighbors(max_dist)
+        self.halo = torch.as_tensor(
+            tiling.bounds + [-max_dist, -max_dist, max_dist, max_dist],
+            dtype=torch.float32,
+        )
+
         # Edges are unknown until built: bound them by k tx-tx edges per
         # transcript plus its one reference edge, for batching.
         self.edge_bounds = (store.sizes('tx') * (max_k + 1)).tolist()
@@ -104,9 +124,16 @@ class TileFitDataset(Dataset):
             pos = cols[nt]['pos']
             cols[nt]['mask'] = ((pos > lo) & (pos < hi)).all(dim=1)
 
+        others = [t for t in query_ptr(self.halo_neighbors, idx).sort().values.tolist() if t != idx]
+        if others:
+            _, halo = self.store.read('tx', others, columns=['pos'])
+            halo_pos = halo['pos'][_in_box(halo['pos'], self.halo[idx, :2], self.halo[idx, 2:])]
+        else:
+            halo_pos = cols['tx']['pos'][:0]
+
         # single-threaded kNN: dataloader workers already run in parallel
         tx_edges, belongs = _tile_edges(
-            cols['tx'], ids['bd'], self.max_k, self.max_dist, workers=1,
+            cols['tx'], halo_pos, ids['bd'], self.max_k, self.max_dist, workers=1,
         )
         return _tile_graph(cols, {
             ('tx', 'neighbors', 'tx'): tx_edges,
@@ -154,12 +181,14 @@ class TilePredictDataset(Dataset):
         self.prediction_max_k = prediction_max_k
         self.mode = mode
 
-        # Neighboring tiles, and each tile grown by the margin
-        self.neighbors = tiling.neighbors(margin)
+        # Neighboring tiles (out to the kNN halo), and each tile grown by
+        # the margin, and by the margin plus the halo
+        self.neighbors = tiling.neighbors(margin + max_dist)
         self.outer = torch.as_tensor(
             tiling.bounds + [-margin, -margin, margin, margin],
             dtype=torch.float32,
         )
+        self.halo = self.outer + torch.tensor([-max_dist, -max_dist, max_dist, max_dist])
 
         # Edge bound per tile for batching, from exact transcript counts: k
         # tx-tx edges, one reference edge and ~one candidate edge per
@@ -189,12 +218,14 @@ class TilePredictDataset(Dataset):
             start, end = self.store.span(nt, idx)
             own = (ids[nt] >= start) & (ids[nt] < end)
             keep = own | ((pos >= lo) & (pos < hi)).all(dim=1)
+            if nt == 'tx':
+                halo_pos = pos[~keep & _in_box(pos, self.halo[idx, :2], self.halo[idx, 2:])]
             ids[nt] = ids[nt][keep]
             cols[nt] = {k: v[keep] for k, v in cols[nt].items()}
             cols[nt]['predict_mask'] = own[keep]
 
         tx_edges, belongs = _tile_edges(
-            cols['tx'], ids['bd'], self.max_k, self.max_dist, workers=1,
+            cols['tx'], halo_pos, ids['bd'], self.max_k, self.max_dist, workers=1,
         )
         # only the tile's own transcripts are predicted; margin ones just
         # pass messages, so they need no candidates

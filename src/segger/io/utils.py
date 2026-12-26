@@ -1,9 +1,13 @@
+import logging
+
 from numpy.typing import ArrayLike
 import geopandas as gpd
 import numpy as np
 import skimage
 import shapely
 import cv2
+
+logger = logging.getLogger(__name__)
 
 def masks_to_contours(masks: ArrayLike) -> np.ndarray:
     """
@@ -104,58 +108,53 @@ def resort_coordinates(poly: shapely.Polygon) -> shapely.Polygon:
 
 def fix_self_intersection(poly: shapely.Polygon) -> shapely.Polygon:
     """
-    Attempts to fix self-intersecting polygons using buffer(0).
-    Raises if fixing failed or the result is not a Polygon.
+    Attempts to fix self-intersecting polygons using buffer(0), keeping the
+    largest polygonal part. Falls back to make_valid if buffer(0) returns
+    multiple parts or no valid Polygon. Raises if fixing failed.
     """
     if poly.is_valid:
         return poly
 
-    # buffer(0) is a common trick to fix self-intersections
+    # buffer(0) is a common trick to fix self-intersections and preserves holes
     fixed_poly = poly.buffer(0)
-
-    # buffer(0) might return MultiPolygon - take largest component
-    if fixed_poly.geom_type == 'MultiPolygon':
-        fixed_poly = max(fixed_poly.geoms, key=lambda p: p.area)
-        
-    # Ensure the result is actually a Polygon (not Point/LineString/Empty)
-    if (fixed_poly.geom_type == 'Polygon') and (fixed_poly.is_valid):
+    if (fixed_poly.geom_type == 'Polygon') and fixed_poly.is_valid:
         return fixed_poly
-    
+
+    # buffer(0) can discard area when the repair splits the polygon; make_valid
+    # exposes all parts so the largest polygonal one can be chosen explicitly.
+    repaired = shapely.make_valid(poly)
+    parts = shapely.get_parts(shapely.get_parts(repaired))
+    polygons = parts[shapely.get_type_id(parts) == shapely.GeometryType.POLYGON]
+    if len(polygons) > 0:
+        fixed_poly = max(polygons, key=shapely.area)
+        if fixed_poly.is_valid:
+            return fixed_poly
+
     raise Exception("Running the Zero-Distance Buffer failed to handle the error")
-        
+
 
 def fix_invalid_geometry(gdf: gpd.GeoDataFrame) -> gpd.GeoDataFrame:
     """
-    Fix invalid geometries by first resorting coordinates, 
-    and then attempting to fix self-intersections via buffer(0) 
-    for those that remain invalid.
+    Fix invalid geometries by attempting buffer(0) first, and resorting
+    exterior coordinates only when buffer(0) cannot repair the polygon.
     """
-    
     # Identify initial invalid geometries
     mask = ~gdf.geometry.is_valid
     if not mask.any(): return gdf
 
-    # First attempt: Resort coordinates
-    fixed_step1 = gdf.loc[mask].geometry.apply(resort_coordinates)
-    gdf.loc[mask, gdf.geometry.name] = fixed_step1
+    fixed = []
+    for geom in gdf.geometry[mask]:
+        try:
+            fixed.append(fix_self_intersection(geom))
+        except Exception:
+            repaired = resort_coordinates(geom)
+            if not repaired.is_valid:
+                raise
+            fixed.append(repaired)
 
-    # Check if any are STILL invalid after resort and identify them
-    sub_gdf = gdf.loc[mask]
-    mask_still_invalid = ~sub_gdf.geometry.is_valid
-    
-    # If everything is fixed, we are done
-    if not mask_still_invalid.any(): return gdf
+    gdf.loc[mask, gdf.geometry.name] = fixed
+    logger.warning("Repaired %d invalid boundary polygons.", int(mask.sum()))
 
-    # Get the global indices of rows that are still invalid
-    problem_indices = sub_gdf[mask_still_invalid].index
-
-    # Second attempt: Fix self-intersections (buffer(0))
-    fixed_step2 = gdf.loc[problem_indices].geometry.apply(fix_self_intersection)
-
-    # Update the GeoDataFrame
-    # Note: this will assign None if the fix failed.
-    gdf.loc[problem_indices, gdf.geometry.name] = fixed_step2
-    
     return gdf
 
 
